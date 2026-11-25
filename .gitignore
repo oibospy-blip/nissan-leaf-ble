@@ -5,3 +5,5 @@
 .vscode/ipch
 *.pyc
 .DS_Store
+
+src/idf_component.yml
