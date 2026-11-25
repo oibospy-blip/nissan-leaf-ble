@@ -310,8 +310,10 @@ static void sendRedirectRoot() {
 static void sendPortalHtml() {
   // Stream PROGMEM in chunks — more reliable than one big write on SoftAP
   const size_t len = strlen_P(INDEX_HTML);
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
   server.setContentLength(len);
-  server.send(200, "text/html", "");
+  server.send(200, "text/html; charset=utf-8", "");
   const size_t chunk = 512;
   char buf[chunk + 1];
   size_t sent = 0;
