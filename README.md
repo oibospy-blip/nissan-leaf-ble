@@ -14,6 +14,8 @@ ESP32-C3 Zero SoftAP + TWAI sniffer for **Nissan Leaf 2019 (ZE1) EV-CAN** @ **50
 
 Works with **no CAN** connected: values show **—** / “waiting for CAN”, empty charts.
 
+**Phone tip:** After joining **LEAF**, choose *Use without internet* / keep Wi‑Fi (don’t stay on cellular only). Open **http://192.168.4.1/** — captive DNS should also pop the portal.
+
 ## Hardware
 
 | Item | Notes |

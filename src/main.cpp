@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <math.h>
 #include "driver/twai.h"
 #include "web_page.h"
@@ -83,6 +84,11 @@ struct Metrics {
 
 static Metrics g;
 static WebServer server(80);
+static DNSServer dnsServer;
+static const IPAddress AP_IP(192, 168, 4, 1);
+static const IPAddress AP_GW(192, 168, 4, 1);
+static const IPAddress AP_MASK(255, 255, 255, 0);
+static uint32_t g_last_ap_log_ms = 0;
 
 static HistPoint g_soc_hist[HIST_CAPACITY];
 static uint16_t g_soc_len = 0, g_soc_head = 0;
@@ -254,22 +260,71 @@ static void handleHistory() {
   server.send(200, "application/json", j);
 }
 
+static void sendRedirectRoot() {
+  server.sendHeader("Location", "http://192.168.4.1/", true);
+  server.send(302, "text/plain", "");
+}
+
+static void handleCaptive() {
+  // Android / iOS captive checks — serve portal HTML so the phone opens our UI
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
 static void initSoftAp() {
+  // Clean AP-only bring-up (no STA, no sleep) — fixes phones that associate but get no IPv4 route
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  delay(150);
   WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1),
-                    IPAddress(255, 255, 255, 0));
-  const bool ok = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
-  Serial.printf("SoftAP %s SSID=%s pass=%s IP=%s\n", ok ? "OK" : "FAIL", WIFI_AP_SSID,
-                WIFI_AP_PASS, WiFi.softAPIP().toString().c_str());
+  WiFi.setSleep(false);
+
+  // softAPConfig before softAP; force classic 192.168.4.1/24
+  const bool cfg_ok = WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
+  // channel 1, visible, max 4 clients; WPA2 via password length >= 8
+  const bool ap_ok = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS, 1, 0, 4);
+  delay(250);
+
+  // Re-assert IP after start (some IDF builds ignore first softAPConfig)
+  WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
+  delay(50);
+
+  Serial.printf("SoftAP cfg=%d ap=%d SSID=%s pass=%s IP=%s\n",
+                (int)cfg_ok, (int)ap_ok, WIFI_AP_SSID, WIFI_AP_PASS,
+                WiFi.softAPIP().toString().c_str());
+
+  // Captive DNS: every name → 192.168.4.1 (helps phones that refuse “no internet” AP)
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+  dnsServer.start(53, "*", AP_IP);
+  Serial.println("DNS captive * -> 192.168.4.1");
 }
 
 static void initWeb() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/history", HTTP_GET, handleHistory);
-  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+
+  // Captive portal detection endpoints
+  server.on("/generate_204", HTTP_GET, handleCaptive);
+  server.on("/gen_204", HTTP_GET, handleCaptive);
+  server.on("/hotspot-detect.html", HTTP_GET, handleCaptive);
+  server.on("/library/test/success.html", HTTP_GET, handleCaptive);
+  server.on("/ncsi.txt", HTTP_GET, []() { server.send(200, "text/plain", "Microsoft NCSI"); });
+  server.on("/connecttest.txt", HTTP_GET, []() { server.send(200, "text/plain", "Microsoft Connect Test"); });
+  server.on("/fwlink/", HTTP_GET, sendRedirectRoot);
+  server.on("/canonical.html", HTTP_GET, handleCaptive);
+
+  server.onNotFound([]() {
+    // Any unknown host/path → portal (DNS already points here)
+    if (server.method() == HTTP_GET) {
+      handleCaptive();
+    } else {
+      sendRedirectRoot();
+    }
+  });
+
   server.begin();
-  Serial.println("HTTP http://192.168.4.1/");
+  Serial.println("HTTP ready http://192.168.4.1/");
 }
 
 static bool initTwai() {
@@ -425,16 +480,19 @@ static void printLine() {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
-  delay(300);
+  delay(500);
   Serial.println();
   Serial.println("LEAF ZE1 EV-CAN full sniffer + SoftAP");
   initSoftAp();
+  delay(100);
   initWeb();
   g.twai_ok = initTwai();
-  Serial.println("WiFi LEAF / 12345678 → http://192.168.4.1/");
+  Serial.printf("Stations=%u  open http://192.168.4.1/  (on phone: use Wi‑Fi without internet)\n",
+                WiFi.softAPgetStationNum());
 }
 
 void loop() {
+  dnsServer.processNextRequest();
   server.handleClient();
 
   if (g.twai_ok) {
@@ -514,5 +572,10 @@ void loop() {
   if (now - g_last_print_ms >= 2000) {
     printLine();
     g_last_print_ms = now;
+  }
+  if (now - g_last_ap_log_ms >= 10000) {
+    Serial.printf("AP IP=%s stations=%u\n", WiFi.softAPIP().toString().c_str(),
+                  WiFi.softAPgetStationNum());
+    g_last_ap_log_ms = now;
   }
 }
