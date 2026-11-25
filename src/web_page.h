@@ -1,0 +1,132 @@
+#pragma once
+// SoftAP dashboard — offline (no CDN)
+
+static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<title>LEAF</title>
+<style>
+:root{--bg:#0f1410;--panel:#182019;--ink:#e8f0e4;--muted:#8a9a86;--soc:#6dbf6a;--soh:#c4b06a;--amp:#6aa7c4;--tmp:#c48a6a;--wait:#c47a5a;--line:#2a352c;--ok:#9fd89a}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(120% 80% at 50% -10%,#1c2a1e 0%,var(--bg) 55%);color:var(--ink);font-family:"Segoe UI",system-ui,sans-serif;padding:1rem 1rem 2rem}
+header{text-align:center;margin:.4rem 0 1rem}.brand{font-size:clamp(2.2rem,9vw,3.4rem);font-weight:700;letter-spacing:.18em;margin:0}
+.sub{color:var(--muted);margin:.3rem 0 0;font-size:.9rem}
+.wrap{max-width:880px;margin:0 auto;display:grid;gap:.75rem}
+.row{display:grid;gap:.75rem}@media(min-width:640px){.row2{grid-template-columns:1fr 1fr}.row3{grid-template-columns:1fr 1fr 1fr}.row4{grid-template-columns:1fr 1fr 1fr 1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:.9rem 1rem}
+.lbl{color:var(--muted);font-size:.72rem;letter-spacing:.08em;text-transform:uppercase}
+.big{font-size:clamp(2.2rem,10vw,3.4rem);font-weight:700;line-height:1.05;margin:.15rem 0}.soc{color:var(--soc)}.soh{color:var(--soh)}
+.num{font-size:clamp(1.35rem,5vw,1.85rem);font-weight:700;margin:.1rem 0}.meta{color:var(--muted);font-size:.8rem}
+.badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;font-size:.72rem;border:1px solid var(--line);color:var(--muted)}.badge.ok{color:var(--ok);border-color:#3a5a3a}.badge.wait{color:var(--wait);border-color:#5a3a2a}
+h2{font-size:.85rem;margin:0 0 .5rem;color:var(--muted);font-weight:600}
+canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10px}
+.kv{display:flex;justify-content:space-between;gap:.5rem;padding:.28rem 0;border-bottom:1px solid #222a23;font-size:.9rem}.kv:last-child{border:0}.kv span:last-child{font-weight:600}
+.foot{text-align:center;color:var(--muted);font-size:.75rem;margin-top:.5rem}
+</style>
+</head>
+<body>
+<header>
+  <p class="brand">LEAF</p>
+  <p class="sub">ZE1 EV-CAN · SoftAP dashboard</p>
+</header>
+<div class="wrap">
+  <div class="row row2">
+    <div class="card"><div class="lbl">SOC (0x55B)</div><div class="big soc" id="soc">—</div><div class="meta" id="socMeta">waiting for CAN</div></div>
+    <div class="card"><div class="lbl">SOH (0x5BC)</div><div class="big soh" id="soh">—</div><div class="meta" id="sohMeta">waiting for CAN</div></div>
+  </div>
+  <div class="row row3">
+    <div class="card"><div class="lbl">Dash SOC</div><div class="num" id="dashSoc">—</div><div class="meta">0x59E</div></div>
+    <div class="card"><div class="lbl">GIDS</div><div class="num" id="gids">—</div><div class="meta">0x5BC</div></div>
+    <div class="card"><div class="lbl">Bus</div><div class="num" style="font-size:1.1rem"><span class="badge wait" id="canBadge">CAN: waiting</span></div><div class="meta" id="statusTxt">waiting for CAN</div></div>
+  </div>
+  <div class="row row4">
+    <div class="card"><div class="lbl">Pack V</div><div class="num" id="packV">—</div></div>
+    <div class="card"><div class="lbl">Pack A</div><div class="num" id="packA">—</div></div>
+    <div class="card"><div class="lbl">Pack kW</div><div class="num" id="packKw">—</div></div>
+    <div class="card"><div class="lbl">Relay</div><div class="num" id="relay">—</div></div>
+  </div>
+  <div class="row row2">
+    <div class="card">
+      <h2>Power limits / status</h2>
+      <div class="kv"><span>Discharge limit</span><span id="pOut">—</span></div>
+      <div class="kv"><span>Charge limit</span><span id="pIn">—</span></div>
+      <div class="kv"><span>Charger max</span><span id="pChg">—</span></div>
+      <div class="kv"><span>Power limit reason</span><span id="pReason">—</span></div>
+      <div class="kv"><span>Failsafe / cut</span><span id="failsafe">—</span></div>
+      <div class="kv"><span>Interlock</span><span id="interlock">—</span></div>
+    </div>
+    <div class="card">
+      <h2>Temperatures / cells</h2>
+      <div class="kv"><span>Pack temp (0x5C0)</span><span id="batTemp">—</span></div>
+      <div class="kv"><span>Temp min / max / avg</span><span id="tempMma">—</span></div>
+      <div class="kv"><span>Dash temp segment</span><span id="tempSeg">—</span></div>
+      <div class="kv"><span>Cell mV min / max</span><span id="cellMm">—</span></div>
+      <div class="kv"><span>Cell Δ mV</span><span id="cellD">—</span></div>
+      <div class="kv"><span>Motor / inverter °C</span><span id="motInv">—</span></div>
+    </div>
+  </div>
+  <div class="card"><h2>SOC history (~60 min)</h2><canvas id="cSoc" width="800" height="180"></canvas></div>
+  <div class="card"><h2>Pack current (A)</h2><canvas id="cCur" width="800" height="180"></canvas></div>
+  <div class="card"><h2>Pack temperature (°C)</h2><canvas id="cTmp" width="800" height="180"></canvas></div>
+</div>
+<p class="foot">Status 1.5s · history 5s · http://192.168.4.1/</p>
+<script>
+const S=1500,H=5000; let hist={soc:[],current:[],temp:[]};
+const $=id=>document.getElementById(id);
+function age(ms){if(ms==null)return 'no data'; if(ms<2000)return 'just now'; if(ms<60000)return Math.round(ms/1000)+'s ago'; return Math.round(ms/60000)+'m ago';}
+function n(v,d,u){return v==null||v===undefined?'—':Number(v).toFixed(d)+(u||'');}
+function draw(id,series,color,ymin,ymax,unit){
+  const c=$(id),ctx=c.getContext('2d'),W=c.width,H=c.height,p={l:40,r:10,t:12,b:22};
+  ctx.clearRect(0,0,W,H); ctx.fillStyle='#121812'; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='#243024'; ctx.fillStyle='#6f7f6c'; ctx.font='11px sans-serif'; ctx.lineWidth=1;
+  const spanY=ymax-ymin||1;
+  for(let i=0;i<=4;i++){const v=ymin+spanY*i/4,y=p.t+(1-i/4)*(H-p.t-p.b); ctx.beginPath();ctx.moveTo(p.l,y);ctx.lineTo(W-p.r,y);ctx.stroke();ctx.fillText(v.toFixed(0)+unit,2,y+3);}
+  if(!series||series.length<2){ctx.fillStyle='#8a9a86';ctx.fillText('Waiting for samples…',p.l+8,H/2);return;}
+  const t0=series[0].t,t1=series[series.length-1].t,span=Math.max(1,t1-t0);
+  const x=t=>p.l+((t-t0)/span)*(W-p.l-p.r), y=v=>p.t+(1-(Math.min(ymax,Math.max(ymin,v))-ymin)/spanY)*(H-p.t-p.b);
+  ctx.strokeStyle=color; ctx.lineWidth=2; ctx.beginPath();
+  series.forEach((pt,i)=>{const X=x(pt.t),Y=y(pt.v); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y);}); ctx.stroke();
+}
+async function status(){
+  try{
+    const j=await (await fetch('/api/status')).json();
+    $('soc').textContent=j.soc_valid?Number(j.soc).toFixed(1)+'%':'—';
+    $('soh').textContent=j.soh_valid?Math.round(j.soh)+'%':'—';
+    $('socMeta').textContent=j.soc_valid?('updated '+age(j.soc_age_ms)):'waiting for CAN';
+    $('sohMeta').textContent=j.soh_valid?('updated '+age(j.soh_age_ms)):'waiting for CAN';
+    $('dashSoc').textContent=j.dash_soc!=null?Number(j.dash_soc).toFixed(1)+'%':'—';
+    $('gids').textContent=j.gids!=null?j.gids:'—';
+    $('packV').textContent=n(j.pack_v,1,' V');
+    $('packA').textContent=n(j.pack_a,1,' A');
+    $('packKw').textContent=n(j.pack_kw,2,' kW');
+    $('relay').textContent=j.relay_on==null?'—':(j.relay_on?'ON':'OFF');
+    $('pOut').textContent=n(j.p_discharge_kw,2,' kW');
+    $('pIn').textContent=n(j.p_charge_kw,2,' kW');
+    $('pChg').textContent=n(j.p_charger_kw,2,' kW');
+    $('pReason').textContent=j.power_limit_reason!=null?j.power_limit_reason:'—';
+    $('failsafe').textContent=(j.failsafe!=null?j.failsafe:'—')+' / cut '+(j.relay_cut!=null?j.relay_cut:'—');
+    $('interlock').textContent=j.interlock==null?'—':(j.interlock?'OK':'open');
+    $('batTemp').textContent=n(j.bat_temp_c,1,' °C');
+    $('tempMma').textContent=[j.temp_min,j.temp_max,j.temp_avg].every(x=>x==null)?'—':
+      n(j.temp_min,1)+' / '+n(j.temp_max,1)+' / '+n(j.temp_avg,1);
+    $('tempSeg').textContent=j.temp_seg_pct!=null?Number(j.temp_seg_pct).toFixed(0)+'%':'—';
+    $('cellMm').textContent=(j.cell_min_mv!=null&&j.cell_max_mv!=null)?(j.cell_min_mv+' / '+j.cell_max_mv):'—';
+    $('cellD').textContent=j.cell_delta_mv!=null?j.cell_delta_mv+' mV':'—';
+    $('motInv').textContent=(j.motor_c!=null||j.inv_c!=null)?(n(j.motor_c,1)+' / '+n(j.inv_c,1)):'—';
+    $('canBadge').textContent=j.can_ok?'CAN: ok':'CAN: waiting';
+    $('canBadge').className='badge '+(j.can_ok?'ok':'wait');
+    $('statusTxt').textContent=j.status||'';
+  }catch(e){$('canBadge').textContent='link error';$('canBadge').className='badge wait';}
+}
+async function history(){
+  try{hist=await (await fetch('/api/history')).json();
+    draw('cSoc',hist.soc,'#6dbf6a',0,100,'%');
+    draw('cCur',hist.current,'#6aa7c4',-200,200,'A');
+    draw('cTmp',hist.temp,'#c48a6a',-20,60,'°');
+  }catch(e){}
+}
+status();history();setInterval(status,S);setInterval(history,H);
+</script>
+</body>
+</html>)HTML";

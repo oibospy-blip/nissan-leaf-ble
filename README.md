@@ -1,76 +1,69 @@
 ﻿# LEAF
 
-ESP32-C3 Zero (PlatformIO `esp32-c3-devkitm-1`) TWAI/CAN sniffer for **Nissan Leaf 2019 (ZE1)** battery **SOC** and **SOH** on **EV-CAN** @ **500 kbps**.
+ESP32-C3 Zero SoftAP + TWAI sniffer for **Nissan Leaf 2019 (ZE1) EV-CAN** @ **500 kbps**.
+
+## WiFi SoftAP
+
+| | |
+|--|--|
+| SSID | **LEAF** |
+| Password | **12345678** |
+| URL | **http://192.168.4.1/** |
+| Status | `GET /api/status` (poll **1.5 s**) |
+| History | `GET /api/history` (poll **5 s**, ~60 min @ 5 s samples) |
+
+Works with **no CAN** connected: values show **—** / “waiting for CAN”, empty charts.
 
 ## Hardware
 
 | Item | Notes |
 |------|--------|
-| MCU | ESP32-C3 Zero (USB Serial/JTAG — this PC: **COM15**) |
-| Transceiver | SN65HVD230 / TJA1050 / similar 3.3 V CAN module |
-| Bus | Leaf **EV-CAN** (LBC/battery). Not AV-CAN / CAR-CAN / IT-CAN. |
-| Rate | 500 kbit/s (Leaf car CAN family) |
+| MCU | ESP32-C3 Zero — this PC **COM15** |
+| CAN TX / RX | **GPIO4** / **GPIO5** (`#define` in `src/main.cpp`) |
+| Mode | TWAI **listen-only** (no ACK, no UDS) |
+| Bus | **EV-CAN** required |
 
-### Default pinout (easy to change)
+## EV-CAN IDs & formulas (ZE1)
 
-Defined in `src/main.cpp`:
+Sources: [dalathegreat EV-can_ZE1.dbc](https://github.com/dalathegreat/leaf_can_bus_messages), [OVMS vehicle_nissanleaf](https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3), LeafSpy / community.
 
-| Signal | GPIO | Wire to transceiver |
-|--------|------|---------------------|
-| `CAN_TX_PIN` | **GPIO4** | TXD |
-| `CAN_RX_PIN` | **GPIO5** | RXD |
-| 3V3 / GND | — | VCC / GND (match module rating) |
+| Metric | ID | Formula |
+|--------|-----|---------|
+| SOC % | `0x55B` | `raw=(d0<<2)\|(d1>>6)`; `/10`; ignore `0x3FF` |
+| Dash SOC % | `0x59E` | `d7 / 2` (ZE1) |
+| GIDS | `0x5BC` | `(d0<<2)\|(d1>>6)` |
+| SOH % | `0x5BC` | `(d4>>1)&0x7F` (1–100) |
+| Dash temp segment % | `0x5BC` | `d3 * 5/12` |
+| Power limit reason | `0x5BC` | `(d5>>5)&7` |
+| Pack current A | `0x1DB` | 11-bit signed motorola; OVMS: `-(raw)/2` (**+ = discharge**) |
+| Pack voltage V | `0x1DB` | `((d2<<2)\|(d3>>6))/2` |
+| Pack power kW | derived | `V * A / 1000` |
+| Main relay | `0x1DB` | `(d3>>5)&1` |
+| Interlock | `0x1DB` | `(d3>>3)&1` |
+| Failsafe / relay cut | `0x1DB` | `d1&7` / `(d1>>3)&3` |
+| Discharge limit kW | `0x1DC` | `((d0<<2)\|(d1>>6))/4` |
+| Charge limit kW | `0x1DC` | `(((d1&0x3F)<<2)\|(d2>>4))/4` |
+| Charger max kW | `0x1DC` | `(((d2&0x0F)<<6)\|(d3>>2))/10` |
+| Pack temp °C | `0x5C0` | AZE0/OVMS: mux `d0>>6` ∈{1,2,3}; `d2/2-40` |
+| Temp min/max/avg | `0x5C0` | DBC mux `d0&7` m1/m2/m3; `((d2>>1)&0x7F)-40` |
+| Cell mV min/max/avg | `0x5C0` | mux m3/m1/m2; `((d5>>2)&0x3F)*40+1900` |
+| Cell Δ mV | derived | `max - min` when both seen |
+| Motor / inverter °C | `0x55A` | DBC: `d5/2`, `d1/2` |
 
-Change the `#define CAN_TX_PIN` / `CAN_RX_PIN` values if your module uses other pins.
+### Not on broadcast EV-CAN (needs UDS)
 
-Firmware runs TWAI in **listen-only** mode (no ACK) so it is safe on a live car bus.
+Per-module live temps and all 96 cell voltages require active polls `0x79B` → `0x7BB` (groups 0x02 / 0x04). This firmware stays **listen-only**, so those stay empty unless present via `0x5C0` hist mux.
 
-## CAN IDs and formulas (ZE1 EV-CAN)
+### ZE1 `0x5C0` note
 
-Sources: [dalathegreat `EV-can_ZE1.dbc`](https://github.com/dalathegreat/leaf_can_bus_messages), [Open Vehicles `vehicle_nissanleaf`](https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3), LeafSpy-era community docs.
+AZE0 mux (`d0>>6`) is well attested for pack temp. ZE1 hist mux (`d0&7`) per DBC may differ; UI shows values when plausible. Prefer UDS for authoritative ZE1 temps/cells.
 
-### SOC — `0x55B` (LB_SOC)
-
-- 10-bit Motorola field from bit 7 (bytes 0–1).
-- Formula: `raw = (data[0] << 2) | (data[1] >> 6)`; `SOC% = raw / 10.0`
-- Ignore `raw == 0x3FF` (invalid).
-- Resolution 0.1%. Used by LeafSpy on startup; LBC “nominal” SOC (may not hit 0%/100% due to buffers).
-
-**Alternative (not primary):** ZE1 dashboard SOC on `0x59E` byte 7 × 0.5 (OVMS / community captures).
-
-### SOH — `0x5BC` (LB_Capacity_Deterioration_Rate)
-
-- Formula: `SOH% = (data[4] >> 1) & 0x7F` (DBC bits 33–39; valid 1–100).
-- Same frame also carries **GIDS** (remaining capacity units): `(data[0] << 2) | (data[1] >> 6)`.
-- OVMS uses a similar extract for pre-ZE1; for ZE1 it prefers BMS diagnostic poll for SOH. For **passive sniffing**, `0x5BC` is the best-attested EV-CAN SOH.
-
-**Alternative (CAR-CAN, not EV-CAN):** `0x5B3` → `SOH = data[1] >> 1` (older LeafSpy CAR-CAN path). Only if your tap is CAR-CAN.
-
-### Bus note (important)
-
-| Bus | Typical content | This firmware |
-|-----|-----------------|---------------|
-| **EV-CAN** | LBC / battery (0x55B, 0x5BC, …) | **Required** |
-| CAR-CAN / AV-CAN | Charger, locks, some cluster mirrors | Different IDs — SOC/SOH lines stay `--` |
-| ZE1 OBD-II | Behind gateway; often silent when off | Prefer gateway/EV-CAN tap, not OBD alone |
-
-If you see traffic but never `0x55B`/`0x5BC`, the module is likely on the wrong Leaf bus.
-
-## Build / flash / monitor
+## Build / flash
 
 ```powershell
 cd C:\Users\radek\Documents\leaf
-pio run
 pio run -t upload --upload-port COM15
 pio device monitor -p COM15 -b 115200
 ```
 
-Serial lines look like:
-
-```text
-SOC=72.5% SOH=94%  (rx=1234 interesting=12)
-```
-
-## Repo
-
-Local git only (`C:\Users\radek\Documents\leaf`). No remote required for now.
+Platform: `espressif32@6.8.1`, board `esp32-c3-devkitm-1`.
