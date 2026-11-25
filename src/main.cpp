@@ -1,7 +1,7 @@
 /**
- * LEAF — ZE1 EV-CAN full broadcast sniffer + SoftAP dashboard
+ * LEAF — ZE1 EV-CAN sniffer + SoftAP + sparse LeafSpy-style UDS cells (0x79B/0x7BB)
  * SoftAP: LEAF / 12345678 → http://192.168.4.1/
- * Listen-only TWAI @ 500 kbps (no UDS polls — cell/temps that need 0x79B stay unavailable).
+ * Broadcast: passive decode. UDS group 0x02 every 60 s (NORMAL TWAI so we can TX).
  */
 
 #include <Arduino.h>
@@ -11,6 +11,7 @@
 #include <math.h>
 #include "driver/twai.h"
 #include "web_page.h"
+#include "uds_cells.h"
 
 #define CAN_TX_PIN GPIO_NUM_4
 #define CAN_RX_PIN GPIO_NUM_5
@@ -161,8 +162,6 @@ static void jsonBool(String &s, const char *key, bool v, bool valid) {
   }
 }
 
-static void handleRoot() { server.send_P(200, "text/html", INDEX_HTML); }
-
 static void handleStatus() {
   const uint32_t now = millis();
   String j;
@@ -241,10 +240,52 @@ static void handleStatus() {
   j += g.interesting;
   j += ",\"uptime_ms\":";
   j += now;
+  j += ",\"cells_uds\":";
+  j += udsGet().valid ? "true" : "false";
+  j += ",\"uds_status\":\"";
+  j += udsGet().status ? udsGet().status : "idle";
+  j += "\"";
   j += ",\"status\":\"";
   j += canOk() ? "ok" : "waiting for CAN";
   j += "\"}";
   server.send(200, "application/json", j);
+}
+
+static void handleCells() {
+  const UdsCells &c = udsGet();
+  const uint32_t now = millis();
+  String j;
+  j.reserve(800);
+  j = "{\"ok\":";
+  j += c.valid ? "true" : "false";
+  j += ",\"count\":96,\"state\":";
+  j += (int)c.state;
+  j += ",\"status\":\"";
+  j += c.status ? c.status : "idle";
+  j += "\",\"age_ms\":";
+  j += c.valid ? String(now - c.updated_ms) : String("null");
+  j += ",\"next_poll_ms\":";
+  j += (c.next_poll_ms > now) ? (c.next_poll_ms - now) : 0;
+  j += ",\"min_mv\":";
+  j += c.valid ? String(c.min_mv) : String("null");
+  j += ",\"max_mv\":";
+  j += c.valid ? String(c.max_mv) : String("null");
+  j += ",\"delta_mv\":";
+  j += c.valid ? String(c.delta_mv) : String("null");
+  j += ",\"cells\":[";
+  if (c.valid) {
+    for (int i = 0; i < UDS_CELL_COUNT; i++) {
+      if (i) j += ',';
+      j += c.mv[i];
+    }
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
+}
+
+static void handleCellsScan() {
+  udsRequestScan();
+  server.send(200, "application/json", "{\"queued\":true}");
 }
 
 static void handleHistory() {
@@ -318,6 +359,8 @@ static void initWeb() {
   server.on("/", HTTP_ANY, []() { handleCaptive(); });
   server.on("/api/status", HTTP_ANY, handleStatus);
   server.on("/api/history", HTTP_ANY, handleHistory);
+  server.on("/api/cells", HTTP_ANY, handleCells);
+  server.on("/api/cells/scan", HTTP_ANY, handleCellsScan);
   server.on("/health", HTTP_ANY, []() { server.send(200, "text/plain", "ok"); });
 
   server.on("/generate_204", HTTP_ANY, handleCaptive);
@@ -340,8 +383,9 @@ static void initWeb() {
 }
 
 static bool initTwai() {
+  // NORMAL required to TX UDS; broadcast traffic is still only observed (sparse TX).
   twai_general_config_t gc =
-      TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_LISTEN_ONLY);
+      TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
   gc.rx_queue_len = 64;
   twai_timing_config_t tc = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t fc = TWAI_FILTER_CONFIG_ACCEPT_ALL();
@@ -353,8 +397,8 @@ static bool initTwai() {
     Serial.println("TWAI start fail");
     return false;
   }
-  Serial.printf("TWAI OK 500k listen-only TX=GPIO%d RX=GPIO%d\n", (int)CAN_TX_PIN,
-                (int)CAN_RX_PIN);
+  Serial.printf("TWAI OK 500k NORMAL TX=GPIO%d RX=GPIO%d (UDS cells every %lus)\n",
+                (int)CAN_TX_PIN, (int)CAN_RX_PIN, (unsigned long)(UDS_POLL_MS / 1000UL));
   return true;
 }
 
@@ -499,8 +543,8 @@ void setup() {
   delay(100);
   initWeb();
   g.twai_ok = initTwai();
-  Serial.printf("Stations=%u  open http://192.168.4.1/  (on phone: use Wi‑Fi without internet)\n",
-                WiFi.softAPgetStationNum());
+  udsInit();
+  Serial.printf("Stations=%u  open http://192.168.4.1/\n", WiFi.softAPgetStationNum());
 }
 
 void loop() {
@@ -518,6 +562,11 @@ void loop() {
       const uint32_t id = msg.identifier;
       const uint8_t *d = msg.data;
       const uint8_t n = msg.data_length_code;
+
+      // UDS ISO-TP path (also watches foreign 0x79B)
+      if (id == UDS_TX_ID || id == UDS_RX_ID) {
+        udsOnFrame(msg);
+      }
 
       switch (id) {
         case CAN_ID_1DB:
@@ -569,6 +618,16 @@ void loop() {
   }
 
   const uint32_t now = millis();
+  if (g.twai_ok) {
+    udsTick(now);
+    const UdsCells &uc = udsGet();
+    if (uc.valid) {
+      g.cell_min_mv = uc.min_mv;
+      g.cell_max_mv = uc.max_mv;
+      g.cell_avg_mv = (uint16_t)((uc.min_mv + uc.max_mv) / 2);
+      g.cell_valid = true;
+    }
+  }
   if ((now - g_last_hist_ms) >= HIST_SAMPLE_MS) {
     if (!isnan(g.soc)) {
       histPush(g_soc_hist, g_soc_len, g_soc_head, g.soc);

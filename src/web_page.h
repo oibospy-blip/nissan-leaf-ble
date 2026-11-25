@@ -21,8 +21,11 @@ header{text-align:center;margin:.4rem 0 1rem}.brand{font-size:clamp(2.2rem,9vw,3
 .badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;font-size:.72rem;border:1px solid var(--line);color:var(--muted)}.badge.ok{color:var(--ok);border-color:#3a5a3a}.badge.wait{color:var(--wait);border-color:#5a3a2a}
 h2{font-size:.85rem;margin:0 0 .5rem;color:var(--muted);font-weight:600}
 canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10px}
+#cCells{height:160px}
 .kv{display:flex;justify-content:space-between;gap:.5rem;padding:.28rem 0;border-bottom:1px solid #222a23;font-size:.9rem}.kv:last-child{border:0}.kv span:last-child{font-weight:600}
-.foot{text-align:center;color:var(--muted);font-size:.75rem;margin-top:.5rem}
+.btn{appearance:none;border:1px solid #3a5a3a;background:#1e2e20;color:var(--ink);border-radius:10px;padding:.45rem .9rem;font-weight:600;cursor:pointer}
+.btn:active{opacity:.8}.foot{text-align:center;color:var(--muted);font-size:.75rem;margin-top:.5rem}
+.rowhead{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.5rem}
 </style>
 </head>
 <body>
@@ -66,13 +69,21 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
       <div class="kv"><span>Motor / inverter °C</span><span id="motInv">—</span></div>
     </div>
   </div>
+  <div class="card">
+    <div class="rowhead">
+      <h2 style="margin:0">Cell pairs (UDS 0x79B / 96×)</h2>
+      <button class="btn" id="scanBtn" type="button">Scan now</button>
+    </div>
+    <div class="meta" id="cellMeta">UDS every 60s · waiting</div>
+    <canvas id="cCells" width="800" height="160"></canvas>
+  </div>
   <div class="card"><h2>SOC history (~60 min)</h2><canvas id="cSoc" width="800" height="180"></canvas></div>
   <div class="card"><h2>Pack current (A)</h2><canvas id="cCur" width="800" height="180"></canvas></div>
   <div class="card"><h2>Pack temperature (°C)</h2><canvas id="cTmp" width="800" height="180"></canvas></div>
 </div>
-<p class="foot">Status 1.5s · history 5s · http://192.168.4.1/</p>
+<p class="foot">Status 1.5s · cells 5s · UDS poll 60s · http://192.168.4.1/</p>
 <script>
-const S=1500,H=5000; let hist={soc:[],current:[],temp:[]};
+const S=1500,H=5000,C=5000; let hist={soc:[],current:[],temp:[]}, cells=[];
 const $=id=>document.getElementById(id);
 function age(ms){if(ms==null)return 'no data'; if(ms<2000)return 'just now'; if(ms<60000)return Math.round(ms/1000)+'s ago'; return Math.round(ms/60000)+'m ago';}
 function n(v,d,u){return v==null||v===undefined?'—':Number(v).toFixed(d)+(u||'');}
@@ -87,6 +98,19 @@ function draw(id,series,color,ymin,ymax,unit){
   const x=t=>p.l+((t-t0)/span)*(W-p.l-p.r), y=v=>p.t+(1-(Math.min(ymax,Math.max(ymin,v))-ymin)/spanY)*(H-p.t-p.b);
   ctx.strokeStyle=color; ctx.lineWidth=2; ctx.beginPath();
   series.forEach((pt,i)=>{const X=x(pt.t),Y=y(pt.v); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y);}); ctx.stroke();
+}
+function drawCells(arr,minv,maxv){
+  const c=$('cCells'),ctx=c.getContext('2d'),W=c.width,H=c.height,p={l:8,r:8,t:10,b:10};
+  ctx.clearRect(0,0,W,H); ctx.fillStyle='#121812'; ctx.fillRect(0,0,W,H);
+  if(!arr||!arr.length){ctx.fillStyle='#8a9a86';ctx.font='12px sans-serif';ctx.fillText('No UDS cell data yet — Scan now or wait ~60s on live EV-CAN',p.l+8,H/2);return;}
+  const lo=(minv!=null?minv:Math.min(...arr))-20, hi=(maxv!=null?maxv:Math.max(...arr))+20;
+  const span=Math.max(1,hi-lo), bw=(W-p.l-p.r)/arr.length;
+  for(let i=0;i<arr.length;i++){
+    const v=arr[i], h=((v-lo)/span)*(H-p.t-p.b);
+    const hot=maxv!=null&&v>=maxv-1, cold=minv!=null&&v<=minv+1;
+    ctx.fillStyle=hot?'#c47a5a':(cold?'#6aa7c4':'#6dbf6a');
+    ctx.fillRect(p.l+i*bw, H-p.b-h, Math.max(1,bw*0.85), h);
+  }
 }
 async function status(){
   try{
@@ -116,7 +140,7 @@ async function status(){
     $('motInv').textContent=(j.motor_c!=null||j.inv_c!=null)?(n(j.motor_c,1)+' / '+n(j.inv_c,1)):'—';
     $('canBadge').textContent=j.can_ok?'CAN: ok':'CAN: waiting';
     $('canBadge').className='badge '+(j.can_ok?'ok':'wait');
-    $('statusTxt').textContent=j.status||'';
+    $('statusTxt').textContent=(j.status||'')+(j.uds_status?' · uds '+j.uds_status:'');
   }catch(e){$('canBadge').textContent='link error';$('canBadge').className='badge wait';}
 }
 async function history(){
@@ -126,7 +150,28 @@ async function history(){
     draw('cTmp',hist.temp,'#c48a6a',-20,60,'°');
   }catch(e){}
 }
-status();history();setInterval(status,S);setInterval(history,H);
+async function cells(){
+  try{
+    const j=await (await fetch('/api/cells')).json();
+    cells=j.cells||[];
+    drawCells(cells,j.min_mv,j.max_mv);
+    const next=j.next_poll_ms!=null?Math.round(j.next_poll_ms/1000)+'s':'?';
+    $('cellMeta').textContent=j.ok
+      ?('min '+j.min_mv+' / max '+j.max_mv+' / Δ '+j.delta_mv+' mV · '+age(j.age_ms)+' · next '+next+' · '+j.status)
+      :('UDS '+j.status+' · next '+next+' · Scan now or wait for EV-CAN + LBC awake');
+    if(j.ok){
+      $('cellMm').textContent=j.min_mv+' / '+j.max_mv;
+      $('cellD').textContent=j.delta_mv+' mV';
+    }
+  }catch(e){}
+}
+$('scanBtn').onclick=async()=>{
+  $('scanBtn').disabled=true; $('cellMeta').textContent='Scan queued…';
+  try{await fetch('/api/cells/scan');}catch(e){}
+  setTimeout(()=>{$('scanBtn').disabled=false;cells();},1500);
+};
+status();history();cells();
+setInterval(status,S);setInterval(history,H);setInterval(cells,C);
 </script>
 </body>
 </html>)HTML";

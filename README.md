@@ -52,9 +52,18 @@ Sources: [dalathegreat EV-can_ZE1.dbc](https://github.com/dalathegreat/leaf_can_
 | Cell Δ mV | derived | `max - min` when both seen |
 | Motor / inverter °C | `0x55A` | DBC: `d5/2`, `d1/2` |
 
-### Not on broadcast EV-CAN (needs UDS)
+### UDS cell pairs (LeafSpy-style, gentle)
 
-Per-module live temps and all 96 cell voltages require active polls `0x79B` → `0x7BB` (groups 0x02 / 0x04). This firmware stays **listen-only**, so those stay empty unless present via `0x5C0` hist mux.
+| | |
+|--|--|
+| TX / RX | `0x79B` / `0x7BB` |
+| Request | `02 21 02` then FC `30 00 00…` |
+| Result | **96** big-endian mV (40 kWh = 96s2p pairs) |
+| Rate | every **60 s** (one outstanding txn); pause **100 s** if foreign `0x79B` |
+| One-shot | `GET/POST /api/cells/scan` or **Scan now** on dashboard |
+| API | `GET /api/cells` → `cells[]`, min/max/Δ |
+
+TWAI runs **NORMAL** so UDS can TX; broadcast metrics stay passive (no other active polls). Per-module temps (`21 04`) not requested.
 
 ### ZE1 `0x5C0` note
 
