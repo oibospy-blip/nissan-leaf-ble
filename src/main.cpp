@@ -13,8 +13,10 @@
 #include "web_page.h"
 #include "uds_cells.h"
 
-#define CAN_TX_PIN GPIO_NUM_4
-#define CAN_RX_PIN GPIO_NUM_5
+// ESP32-C3 Zero / SuperMini silkscreen: D0..D10 = GPIO0..10, then 18/19/20/21.
+// Default CAN: silkscreen D4 -> TX, D5 -> RX (same numbers as GPIO).
+#define CAN_TX_PIN GPIO_NUM_4  // board D4
+#define CAN_RX_PIN GPIO_NUM_5  // board D5
 #define SERIAL_BAUD 115200
 
 #define WIFI_AP_SSID "LEAF"

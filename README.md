@@ -21,9 +21,20 @@ Works with **no CAN** connected: values show **—** / “waiting for CAN”, em
 | Item | Notes |
 |------|--------|
 | MCU | ESP32-C3 Zero — this PC **COM15** |
-| CAN TX / RX | **GPIO4** / **GPIO5** (`#define` in `src/main.cpp`) |
-| Mode | TWAI **listen-only** (no ACK, no UDS) |
+| CAN TX / RX | Board **D4** → transceiver TXD · Board **D5** → transceiver RXD |
+| | (`GPIO4` / `GPIO5` — on this Zero, silkscreen D0–D10 = GPIO0–10) |
+| Mode | TWAI **NORMAL** (sparse UDS TX; broadcast still passive) |
 | Bus | **EV-CAN** required |
+
+### Silkscreen map (C3 Zero)
+
+Pads labeled **D0…D10** then **18 / 19 / 20 / 21** are those GPIO numbers (not XIAO remapping).
+
+| Wire | Board pad | GPIO in firmware |
+|------|-----------|------------------|
+| CAN TX (ESP → transceiver TXD) | **D4** | `GPIO_NUM_4` |
+| CAN RX (transceiver RXD → ESP) | **D5** | `GPIO_NUM_5` |
+| 3V3 / GND | 3V3 / GND | — |
 
 ## EV-CAN IDs & formulas (ZE1)
 
