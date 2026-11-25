@@ -261,17 +261,37 @@ static void handleHistory() {
 }
 
 static void sendRedirectRoot() {
-  server.sendHeader("Location", "http://192.168.4.1/", true);
-  server.send(302, "text/plain", "");
+  server.sendHeader("Cache-Control", "no-cache");
+  server.sendHeader("Location", String("http://") + AP_IP.toString() + "/", true);
+  server.send(302, "text/plain", "Redirect");
+}
+
+static void sendPortalHtml() {
+  // Stream PROGMEM in chunks — more reliable than one big write on SoftAP
+  const size_t len = strlen_P(INDEX_HTML);
+  server.setContentLength(len);
+  server.send(200, "text/html", "");
+  const size_t chunk = 512;
+  char buf[chunk + 1];
+  size_t sent = 0;
+  while (sent < len) {
+    const size_t n = (len - sent > chunk) ? chunk : (len - sent);
+    memcpy_P(buf, INDEX_HTML + sent, n);
+    buf[n] = 0;
+    server.sendContent(buf);
+    sent += n;
+    yield();
+  }
 }
 
 static void handleCaptive() {
-  // Android / iOS captive checks — serve portal HTML so the phone opens our UI
-  server.send_P(200, "text/html", INDEX_HTML);
+  Serial.printf("HTTP %s %s\n", (server.method() == HTTP_GET) ? "GET" : "OTH",
+                server.uri().c_str());
+  sendPortalHtml();
 }
 
 static void initSoftAp() {
-  // Clean AP-only bring-up (no STA, no sleep) — fixes phones that associate but get no IPv4 route
+  // Clean AP-only bring-up (no STA, no sleep)
   WiFi.persistent(false);
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);
@@ -279,13 +299,9 @@ static void initSoftAp() {
   WiFi.mode(WIFI_AP);
   WiFi.setSleep(false);
 
-  // softAPConfig before softAP; force classic 192.168.4.1/24
   const bool cfg_ok = WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
-  // channel 1, visible, max 4 clients; WPA2 via password length >= 8
   const bool ap_ok = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS, 1, 0, 4);
-  delay(250);
-
-  // Re-assert IP after start (some IDF builds ignore first softAPConfig)
+  delay(300);
   WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
   delay(50);
 
@@ -293,38 +309,34 @@ static void initSoftAp() {
                 (int)cfg_ok, (int)ap_ok, WIFI_AP_SSID, WIFI_AP_PASS,
                 WiFi.softAPIP().toString().c_str());
 
-  // Captive DNS: every name → 192.168.4.1 (helps phones that refuse “no internet” AP)
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(53, "*", AP_IP);
   Serial.println("DNS captive * -> 192.168.4.1");
 }
 
 static void initWeb() {
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/history", HTTP_GET, handleHistory);
+  server.on("/", HTTP_ANY, []() { handleCaptive(); });
+  server.on("/api/status", HTTP_ANY, handleStatus);
+  server.on("/api/history", HTTP_ANY, handleHistory);
+  server.on("/health", HTTP_ANY, []() { server.send(200, "text/plain", "ok"); });
 
-  // Captive portal detection endpoints
-  server.on("/generate_204", HTTP_GET, handleCaptive);
-  server.on("/gen_204", HTTP_GET, handleCaptive);
-  server.on("/hotspot-detect.html", HTTP_GET, handleCaptive);
-  server.on("/library/test/success.html", HTTP_GET, handleCaptive);
-  server.on("/ncsi.txt", HTTP_GET, []() { server.send(200, "text/plain", "Microsoft NCSI"); });
-  server.on("/connecttest.txt", HTTP_GET, []() { server.send(200, "text/plain", "Microsoft Connect Test"); });
-  server.on("/fwlink/", HTTP_GET, sendRedirectRoot);
-  server.on("/canonical.html", HTTP_GET, handleCaptive);
+  server.on("/generate_204", HTTP_ANY, handleCaptive);
+  server.on("/gen_204", HTTP_ANY, handleCaptive);
+  server.on("/hotspot-detect.html", HTTP_ANY, handleCaptive);
+  server.on("/library/test/success.html", HTTP_ANY, handleCaptive);
+  server.on("/ncsi.txt", HTTP_ANY, []() { server.send(200, "text/plain", "Microsoft NCSI"); });
+  server.on("/connecttest.txt", HTTP_ANY,
+            []() { server.send(200, "text/plain", "Microsoft Connect Test"); });
+  server.on("/fwlink/", HTTP_ANY, sendRedirectRoot);
+  server.on("/canonical.html", HTTP_ANY, handleCaptive);
 
   server.onNotFound([]() {
-    // Any unknown host/path → portal (DNS already points here)
-    if (server.method() == HTTP_GET) {
-      handleCaptive();
-    } else {
-      sendRedirectRoot();
-    }
+    Serial.printf("HTTP miss %s -> portal\n", server.uri().c_str());
+    handleCaptive();
   });
 
   server.begin();
-  Serial.println("HTTP ready http://192.168.4.1/");
+  Serial.println("HTTP ready http://192.168.4.1/  (/health = ok)");
 }
 
 static bool initTwai() {
