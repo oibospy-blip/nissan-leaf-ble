@@ -41,6 +41,19 @@ Pads labeled **D0…D10** then **18 / 19 / 20 / 21** are those GPIO numbers (not
 
 Raw API: `GET /api/can` · `?bitrate=250|500` · `?mode=listen|normal` · `?swap=1`
 
+### Timed scans + flash logs
+
+| | |
+|--|--|
+| UI | **Timed bus scans** + **Saved scan logs** on http://192.168.4.1/ |
+| Start | `GET /api/scan?bitrate=500&mode=listen&swap=0&seconds=8` |
+| Status | `GET /api/scan` |
+| List | `GET /api/logs` |
+| Download | `GET /api/log?name=scan_000001.json` (attachment) |
+| Delete | `GET /api/log/delete?name=…` |
+
+Logs live in LittleFS `/logs/` and survive reboot (up to 24 files).
+
 ## EV-CAN IDs & formulas (ZE1)
 
 Sources: [dalathegreat EV-can_ZE1.dbc](https://github.com/dalathegreat/leaf_can_bus_messages), [OVMS vehicle_nissanleaf](https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3), LeafSpy / community.

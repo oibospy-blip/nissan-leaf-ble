@@ -36,7 +36,8 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
   <p class="brand">LEAF</p>
   <p class="sub">ZE1 EV-CAN · SoftAP dashboard</p>
   <a class="toplink" href="#raw">Raw CAN ↓</a>
-  · <a class="toplink" href="#cells">Cell pairs ↓</a>
+  · <a class="toplink" href="#scans">Scans ↓</a>
+  · <a class="toplink" href="#logs">Logs ↓</a>
 </header>
 <div class="wrap">
   <div class="card cells" id="raw">
@@ -57,6 +58,33 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
       <button class="btn" type="button" id="btnSwap">Swap TX/RX</button>
     </div>
     <div class="meta" style="margin-top:.45rem">Ignition/Ready ON. ZE1 OBD 6/14 may be gated CAR-CAN (not EV-CAN).</div>
+  </div>
+
+  <div class="card cells" id="scans">
+    <div class="rowhead">
+      <h2 style="margin:0">Timed bus scans (saved to flash)</h2>
+      <span class="badge wait" id="scanBadge">idle</span>
+    </div>
+    <div class="meta" id="scanMeta">Pick bitrate/mode · each run lasts ~8s · results kept after reboot</div>
+    <div class="kv"><span>Live RX this scan</span><span id="scanRx">—</span></div>
+    <div class="kv"><span>Last saved</span><span id="scanLast">—</span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.55rem">
+      <button class="btn" type="button" data-scan="500,listen,0">Scan 500k LISTEN</button>
+      <button class="btn" type="button" data-scan="250,listen,0">Scan 250k LISTEN</button>
+      <button class="btn" type="button" data-scan="500,normal,0">Scan 500k NORMAL</button>
+      <button class="btn" type="button" data-scan="250,normal,0">Scan 250k NORMAL</button>
+      <button class="btn" type="button" data-scan="500,listen,1">Scan 500k LISTEN swap</button>
+      <button class="btn" type="button" data-scan="250,listen,1">Scan 250k LISTEN swap</button>
+    </div>
+  </div>
+
+  <div class="card" id="logs">
+    <div class="rowhead">
+      <h2 style="margin:0">Saved scan logs</h2>
+      <button class="btn" type="button" id="btnLogsRefresh">Refresh</button>
+    </div>
+    <div class="meta">Download JSON to PC · survives reboot (LittleFS)</div>
+    <div id="logList" class="meta" style="margin-top:.5rem">Loading…</div>
   </div>
 
   <div class="row row2">
@@ -226,9 +254,50 @@ $('btnNormal').onclick=()=>canSet('mode=normal');
 $('btnSwap').onclick=async()=>{
   try{const j=await (await fetch('/api/can')).json(); await canSet('swap='+(j.swap?0:1));}catch(e){}
 };
+async function pollScan(){
+  try{
+    const j=await (await fetch('/api/scan')).json();
+    $('scanBadge').textContent=j.status||'idle';
+    $('scanBadge').className='badge '+(j.busy?'ok':'wait');
+    $('scanMeta').textContent=j.busy
+      ?((j.mode||'').toUpperCase()+' · '+j.bitrate_kbps+' kbps · remain '+Math.ceil((j.remain_ms||0)/1000)+'s')
+      :('Pick a scan · last file '+(j.last_file||'—'));
+    $('scanRx').textContent=j.busy?j.rx_now:(j.last_rx!=null?j.last_rx:'—');
+    $('scanLast').textContent=j.last_file||'—';
+    if(!j.busy) rawCan();
+  }catch(e){}
+}
+async function startScan(br,mode,swap){
+  $('scanBadge').textContent='starting';
+  try{await fetch('/api/scan?bitrate='+br+'&mode='+mode+'&swap='+swap+'&seconds=8');}catch(e){}
+  pollScan(); refreshLogs();
+}
+document.querySelectorAll('[data-scan]').forEach(btn=>{
+  btn.onclick=()=>{const p=btn.getAttribute('data-scan').split(','); startScan(p[0],p[1],p[2]);};
+});
+async function refreshLogs(){
+  try{
+    const j=await (await fetch('/api/logs')).json();
+    const box=$('logList');
+    if(!j.files||!j.files.length){box.textContent='No logs yet — run a timed scan.';return;}
+    box.innerHTML=j.files.map(f=>{
+      const n=f.name||'';
+      return '<div class="kv"><span>'+n+' ('+f.size+' B)</span><span>'+
+        '<a class="toplink" href="/api/log?name='+encodeURIComponent(n)+'">Download</a> · '+
+        '<a class="toplink" href="#" data-del="'+n+'">Delete</a></span></div>';
+    }).join('');
+    box.querySelectorAll('[data-del]').forEach(a=>{
+      a.onclick=async(ev)=>{ev.preventDefault();
+        await fetch('/api/log/delete?name='+encodeURIComponent(a.getAttribute('data-del')));
+        refreshLogs();};
+    });
+  }catch(e){$('logList').textContent='Logs unavailable';}
+}
+$('btnLogsRefresh').onclick=()=>refreshLogs();
 drawCells([],null,null);
-rawCan();status();history();cells();
-setInterval(rawCan,1000);setInterval(status,S);setInterval(history,H);setInterval(cells,C);
+rawCan();status();history();cells();pollScan();refreshLogs();
+setInterval(rawCan,1000);setInterval(pollScan,1000);
+setInterval(status,S);setInterval(history,H);setInterval(cells,C);
 </script>
 </body>
 </html>)HTML";

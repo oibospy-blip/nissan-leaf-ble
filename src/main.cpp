@@ -12,6 +12,7 @@
 #include "driver/twai.h"
 #include "web_page.h"
 #include "uds_cells.h"
+#include "can_logs.h"
 
 // ESP32-C3 Zero / SuperMini silkscreen: D0..D10 = GPIO0..10, then 18/19/20/21.
 // Default CAN: silkscreen D4 -> TX, D5 -> RX (same numbers as GPIO).
@@ -68,6 +69,11 @@ static gpio_num_t g_rx_pin = CAN_RX_PIN;
 
 static void handleCan();
 static bool startTwai();
+static bool applyTwaiParams(uint16_t bitrate_kbps, bool listen_only, bool swap);
+static void handleScan();
+static void handleLogs();
+static void handleLogGet();
+static void handleLogDelete();
 
 struct Metrics {
   float soc = NAN;
@@ -227,13 +233,28 @@ static bool startTwai() {
   }
   g_can.installed = true;
   g.twai_ok = true;
-  // UDS needs NORMAL + don't auto-spam until we see traffic
   udsSetAutoPoll(false);
   Serial.printf("TWAI OK %uk %s TX=GPIO%d(%s) RX=GPIO%d(%s) swap=%d\n",
                 (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
                 (int)g_tx_pin, g_can.pins_swapped ? "D5" : "D4", (int)g_rx_pin,
                 g_can.pins_swapped ? "D4" : "D5", (int)g_can.pins_swapped);
   return true;
+}
+
+static bool applyTwaiParams(uint16_t bitrate_kbps, bool listen_only, bool swap) {
+  g_can.bitrate_kbps = bitrate_kbps;
+  g_can.listen_only = listen_only;
+  g_can.pins_swapped = swap;
+  // Reset counters for clean scan window visibility (lifetime still in logs as delta)
+  g_can.rx_total = 0;
+  g_can.rx_ext = 0;
+  g_can.rx_rtr = 0;
+  g_can.last_id_count = 0;
+  g_can.last_id_head = 0;
+  g_can.last_id = 0;
+  g_can.last_rx_ms = 0;
+  g.rx = 0;
+  return startTwai();
 }
 
 static void jsonNum(String &s, const char *key, float v, int decimals, bool valid) {
@@ -483,6 +504,10 @@ static void initWeb() {
   server.on("/", HTTP_ANY, []() { handleCaptive(); });
   server.on("/api/status", HTTP_ANY, handleStatus);
   server.on("/api/can", HTTP_ANY, handleCan);
+  server.on("/api/scan", HTTP_ANY, handleScan);
+  server.on("/api/logs", HTTP_ANY, handleLogs);
+  server.on("/api/log", HTTP_ANY, handleLogGet);
+  server.on("/api/log/delete", HTTP_ANY, handleLogDelete);
   server.on("/api/history", HTTP_ANY, handleHistory);
   server.on("/api/cells", HTTP_ANY, handleCells);
   server.on("/api/cells/scan", HTTP_ANY, handleCellsScan);
@@ -595,6 +620,101 @@ static void handleCan() {
   j += ",\"note\":\"ZE1 OBD 6/14 often CAR-CAN behind gateway — Ready/ignition ON. EV-CAN preferred for SOC.\"";
   j += '}';
   server.send(200, "application/json", j);
+}
+
+static void handleScan() {
+  // GET = status; POST/GET with args starts: ?bitrate=500&mode=listen&swap=0&seconds=8
+  if (server.hasArg("bitrate") || server.hasArg("seconds") || server.hasArg("mode") ||
+      server.method() == HTTP_POST) {
+    if (scanBusy()) {
+      server.send(409, "application/json", "{\"error\":\"scan_busy\"}");
+      return;
+    }
+    uint16_t br = g_can.bitrate_kbps;
+    bool listen = g_can.listen_only;
+    bool swap = g_can.pins_swapped;
+    uint16_t sec = SCAN_DEFAULT_SEC;
+    if (server.hasArg("bitrate")) {
+      br = (uint16_t)server.arg("bitrate").toInt();
+    }
+    if (server.hasArg("mode")) {
+      listen = server.arg("mode") != "normal";
+    }
+    if (server.hasArg("swap")) {
+      swap = server.arg("swap").toInt() != 0;
+    }
+    if (server.hasArg("seconds")) {
+      sec = (uint16_t)server.arg("seconds").toInt();
+    }
+    scanRememberRestore(g_can.bitrate_kbps, g_can.listen_only, g_can.pins_swapped);
+    if (!scanStart(br, listen, swap, sec)) {
+      server.send(500, "application/json", "{\"error\":\"start_failed\"}");
+      return;
+    }
+  }
+  const ScanStatus &st = scanGetStatus();
+  const ScanResult &last = scanGetLast();
+  String j = "{";
+  j += "\"phase\":";
+  j += (int)st.phase;
+  j += ",\"status\":\"";
+  j += st.status ? st.status : "idle";
+  j += "\",\"busy\":";
+  j += scanBusy() ? "true" : "false";
+  j += ",\"duration_s\":";
+  j += st.duration_s;
+  j += ",\"bitrate_kbps\":";
+  j += st.bitrate_kbps;
+  j += ",\"mode\":\"";
+  j += st.listen_only ? "listen" : "normal";
+  j += "\",\"swap\":";
+  j += st.swap ? "true" : "false";
+  j += ",\"rx_now\":";
+  j += st.rx_now;
+  j += ",\"remain_ms\":";
+  if (st.phase == SCAN_RUNNING) {
+    const int32_t rem = (int32_t)(st.ends_ms - millis());
+    j += rem > 0 ? rem : 0;
+  } else {
+    j += 0;
+  }
+  j += ",\"last_file\":\"";
+  j += st.last_file;
+  j += "\",\"last_rx\":";
+  j += last.ok ? String(last.rx_count) : String("null");
+  j += '}';
+  server.send(200, "application/json", j);
+}
+
+static void handleLogs() {
+  if (server.hasArg("clear")) {
+    logsClearAll();
+  }
+  server.send(200, "application/json", logsListJson());
+}
+
+static void handleLogGet() {
+  if (!server.hasArg("name")) {
+    server.send(400, "text/plain", "name required");
+    return;
+  }
+  String body;
+  if (!logsReadFile(server.arg("name"), body)) {
+    server.send(404, "text/plain", "not found");
+    return;
+  }
+  server.sendHeader("Content-Disposition",
+                    "attachment; filename=\"" + server.arg("name") + "\"");
+  server.send(200, "application/json", body);
+}
+
+static void handleLogDelete() {
+  if (!server.hasArg("name")) {
+    server.send(400, "application/json", "{\"error\":\"name\"}");
+    return;
+  }
+  const bool ok = logsDeleteFile(server.arg("name"));
+  server.send(ok ? 200 : 404, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
 }
 
 // --- EV-CAN decoders (ZE1 DBC + OVMS / LeafSpy community) ---
@@ -735,13 +855,16 @@ void setup() {
   Serial.println();
   Serial.println("LEAF raw CAN sniffer + SoftAP (LISTEN 500k default)");
   Serial.println("OBD 6=CAN-H 14=CAN-L 4=GND | ESP D4=TX D5=RX | try ignition ON");
+  logsBegin();
+  scanSetTwaiApply(applyTwaiParams);
   initSoftAp();
   delay(100);
   initWeb();
   udsInit();
   udsSetAutoPoll(false);
   g.twai_ok = initTwai();
-  Serial.printf("Stations=%u  http://192.168.4.1/  /api/can\n", WiFi.softAPgetStationNum());
+  Serial.printf("Stations=%u  http://192.168.4.1/  /api/scan /api/logs\n",
+                WiFi.softAPgetStationNum());
 }
 
 void loop() {
@@ -770,6 +893,7 @@ void loop() {
       rawPushId(id);
       const uint8_t *d = msg.data;
       const uint8_t n = msg.data_length_code;
+      scanOnFrame(id, n, d);
 
       if (!g_can.listen_only && (id == UDS_TX_ID || id == UDS_RX_ID)) {
         udsOnFrame(msg);
@@ -825,7 +949,10 @@ void loop() {
   }
 
   const uint32_t now = millis();
-  if (g.twai_ok && !g_can.listen_only) {
+  pollTwaiErrors();
+  scanTick(now, g_can.rx_total, g_can.tec, g_can.rec, g_can.bus_errors, g_can.bus_off);
+
+  if (g.twai_ok && !g_can.listen_only && !scanBusy()) {
     // Enable gentle auto UDS only after we have seen bus traffic
     if (g_can.rx_total > 0 && !udsAutoPollEnabled()) {
       udsSetAutoPoll(true);
