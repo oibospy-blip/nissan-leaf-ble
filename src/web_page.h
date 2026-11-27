@@ -35,9 +35,30 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
 <header>
   <p class="brand">LEAF</p>
   <p class="sub">ZE1 EV-CAN · SoftAP dashboard</p>
-  <a class="toplink" href="#cells">Cell pairs (96-bar chart) ↓</a>
+  <a class="toplink" href="#raw">Raw CAN ↓</a>
+  · <a class="toplink" href="#cells">Cell pairs ↓</a>
 </header>
 <div class="wrap">
+  <div class="card cells" id="raw">
+    <div class="rowhead">
+      <h2 style="margin:0">Raw CAN sniffer</h2>
+      <span class="badge wait" id="rawBadge">RX 0</span>
+    </div>
+    <div class="meta" id="rawMeta">LISTEN · 500 kbps · D4=TX D5=RX · waiting for any frame</div>
+    <div class="kv"><span>RX total / last ID</span><span id="rawRx">0 / —</span></div>
+    <div class="kv"><span>Recent IDs</span><span id="rawIds" style="font-size:.75rem;word-break:break-all">—</span></div>
+    <div class="kv"><span>TEC / REC / bus_err</span><span id="rawErr">0 / 0 / 0</span></div>
+    <div class="kv"><span>Bus-off</span><span id="rawOff">no</span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.55rem">
+      <button class="btn" type="button" id="btn500">500 kbps</button>
+      <button class="btn" type="button" id="btn250">250 kbps</button>
+      <button class="btn" type="button" id="btnListen">LISTEN</button>
+      <button class="btn" type="button" id="btnNormal">NORMAL</button>
+      <button class="btn" type="button" id="btnSwap">Swap TX/RX</button>
+    </div>
+    <div class="meta" style="margin-top:.45rem">Ignition/Ready ON. ZE1 OBD 6/14 may be gated CAR-CAN (not EV-CAN).</div>
+  </div>
+
   <div class="row row2">
     <div class="card"><div class="lbl">SOC (0x55B)</div><div class="big soc" id="soc">—</div><div class="meta" id="socMeta">waiting for CAN</div></div>
     <div class="card"><div class="lbl">SOH (0x5BC)</div><div class="big soh" id="soh">—</div><div class="meta" id="sohMeta">waiting for CAN</div></div>
@@ -124,6 +145,19 @@ function drawCells(arr,minv,maxv){
   ctx.font='bold 13px sans-serif';
   ctx.fillText(empty?'96 slots (empty) — tap Scan now or wait for EV-CAN UDS':'96 cell pairs (mV)',p.l,14);
 }
+async function rawCan(){
+  try{
+    const j=await (await fetch('/api/can')).json();
+    const ok=!!j.can_ok;
+    $('rawBadge').textContent='RX '+j.rx_total;
+    $('rawBadge').className='badge '+(ok?'ok':'wait');
+    $('rawMeta').textContent=(j.mode||'?').toUpperCase()+' · '+j.bitrate_kbps+' kbps · '+j.tx_silk+'=TX '+j.rx_silk+'=RX'+(j.swap?' (swapped)':'');
+    $('rawRx').textContent=j.rx_total+' / '+(j.last_id!=null?('0x'+Number(j.last_id).toString(16).toUpperCase()):'—');
+    $('rawIds').textContent=(j.last_ids&&j.last_ids.length)?j.last_ids.join(' '):'—';
+    $('rawErr').textContent=j.tec+' / '+j.rec+' / '+j.bus_errors;
+    $('rawOff').textContent=j.bus_off?'YES':'no';
+  }catch(e){}
+}
 async function status(){
   try{
     const j=await (await fetch('/api/status')).json();
@@ -181,12 +215,20 @@ async function cells(){
 }
 $('scanBtn').onclick=async()=>{
   $('scanBtn').disabled=true; $('cellMeta').textContent='Scan queued…';
-  try{await fetch('/api/cells/scan');}catch(e){}
-  setTimeout(()=>{$('scanBtn').disabled=false;cells();},1500);
+  try{await fetch('/api/can?mode=normal'); await fetch('/api/cells/scan');}catch(e){}
+  setTimeout(()=>{$('scanBtn').disabled=false;cells();rawCan();},1500);
+};
+async function canSet(q){try{await fetch('/api/can?'+q); rawCan();}catch(e){}}
+$('btn500').onclick=()=>canSet('bitrate=500');
+$('btn250').onclick=()=>canSet('bitrate=250');
+$('btnListen').onclick=()=>canSet('mode=listen');
+$('btnNormal').onclick=()=>canSet('mode=normal');
+$('btnSwap').onclick=async()=>{
+  try{const j=await (await fetch('/api/can')).json(); await canSet('swap='+(j.swap?0:1));}catch(e){}
 };
 drawCells([],null,null);
-status();history();cells();
-setInterval(status,S);setInterval(history,H);setInterval(cells,C);
+rawCan();status();history();cells();
+setInterval(rawCan,1000);setInterval(status,S);setInterval(history,H);setInterval(cells,C);
 </script>
 </body>
 </html>)HTML";

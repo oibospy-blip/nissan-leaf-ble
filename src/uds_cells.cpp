@@ -8,6 +8,7 @@ static uint8_t g_expect_sn = 1;
 static uint32_t g_txn_start_ms = 0;
 static uint32_t g_last_poll_ms = 0;
 static bool g_we_own_txn = false;
+static bool g_auto_poll = false;  // sniffer-first: off until enabled
 
 static bool twaiSend(uint32_t id, const uint8_t data[8]) {
   twai_message_t msg = {};
@@ -88,13 +89,17 @@ void udsInit() {
   memset(&g_uds, 0, sizeof(g_uds));
   setStatus("idle");
   g_uds.state = UDS_IDLE;
-  g_last_poll_ms = millis();  // delay first poll by full interval
+  g_auto_poll = false;
+  g_last_poll_ms = millis();
   g_uds.next_poll_ms = g_last_poll_ms + UDS_POLL_MS;
 }
 
+void udsSetAutoPoll(bool enable) { g_auto_poll = enable; }
+
+bool udsAutoPollEnabled() { return g_auto_poll; }
+
 void udsRequestScan() {
   g_uds.oneshot_pending = true;
-  // Allow immediate if idle
   if (!g_we_own_txn && millis() >= g_uds.foreign_until_ms) {
     g_last_poll_ms = 0;
   }
@@ -125,11 +130,12 @@ void udsTick(uint32_t now_ms) {
     return;
   }
 
-  const bool due = g_uds.oneshot_pending || (now_ms - g_last_poll_ms) >= UDS_POLL_MS;
+  const bool due =
+      g_uds.oneshot_pending || (g_auto_poll && (now_ms - g_last_poll_ms) >= UDS_POLL_MS);
   if (due) {
     g_uds.oneshot_pending = false;
     if (!startTxn()) {
-      g_last_poll_ms = now_ms;  // backoff even on fail
+      g_last_poll_ms = now_ms;
     }
   }
 }

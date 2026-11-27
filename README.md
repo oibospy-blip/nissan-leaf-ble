@@ -23,8 +23,8 @@ Works with **no CAN** connected: values show **—** / “waiting for CAN”, em
 | MCU | ESP32-C3 Zero — this PC **COM15** |
 | CAN TX / RX | Board **D4** → transceiver TXD · Board **D5** → transceiver RXD |
 | | (`GPIO4` / `GPIO5` — on this Zero, silkscreen D0–D10 = GPIO0–10) |
-| Mode | TWAI **NORMAL** (sparse UDS TX; broadcast still passive) |
-| Bus | **EV-CAN** required |
+| Mode | Default TWAI **LISTEN_ONLY** @ **500 kbps** (raw sniffer). Toggle NORMAL for UDS. |
+| Bus | Prefer **EV-CAN**. OBD **6/14** on ZE1 is often gated CAR-CAN — need Ready/ignition ON. |
 
 ### Silkscreen map (C3 Zero)
 
@@ -35,6 +35,11 @@ Pads labeled **D0…D10** then **18 / 19 / 20 / 21** are those GPIO numbers (not
 | CAN TX (ESP → transceiver TXD) | **D4** | `GPIO_NUM_4` |
 | CAN RX (transceiver RXD → ESP) | **D5** | `GPIO_NUM_5` |
 | 3V3 / GND | 3V3 / GND | — |
+| Leaf OBD (if used) | Pin **6** CAN-H, **14** CAN-L, **4** GND | — |
+
+**Termination:** car bus is usually already terminated — do **not** add a second 120 Ω on the OBD tap unless the transceiver module requires it for a stub. If RX stays 0, try dashboard **Swap TX/RX** and/or **250 kbps**.
+
+Raw API: `GET /api/can` · `?bitrate=250|500` · `?mode=listen|normal` · `?swap=1`
 
 ## EV-CAN IDs & formulas (ZE1)
 

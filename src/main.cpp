@@ -1,7 +1,7 @@
 /**
- * LEAF — ZE1 EV-CAN sniffer + SoftAP + sparse LeafSpy-style UDS cells (0x79B/0x7BB)
+ * LEAF — ZE1 CAN sniffer + SoftAP + optional LeafSpy-style UDS cells
  * SoftAP: LEAF / 12345678 → http://192.168.4.1/
- * Broadcast: passive decode. UDS group 0x02 every 60 s (NORMAL TWAI so we can TX).
+ * Default: LISTEN_ONLY @ 500 kbps, raw frame counter (any ID). UDS oneshot only in NORMAL.
  */
 
 #include <Arduino.h>
@@ -33,11 +33,41 @@
 #define HIST_CAPACITY 720
 #define HIST_SAMPLE_MS 5000
 #define CAN_OK_TIMEOUT_MS 5000
+#define RAW_ID_RING 16
 
 struct HistPoint {
   uint32_t t_ms;
   float v;
 };
+
+struct CanBusState {
+  uint16_t bitrate_kbps = 500;
+  bool listen_only = true;  // sniffer-first
+  bool pins_swapped = false;
+  bool installed = false;
+  uint32_t rx_total = 0;
+  uint32_t rx_ext = 0;
+  uint32_t rx_rtr = 0;
+  uint32_t last_ids[RAW_ID_RING] = {};
+  uint8_t last_id_count = 0;
+  uint8_t last_id_head = 0;
+  uint32_t last_id = 0;
+  uint32_t last_rx_ms = 0;
+  uint32_t tec = 0;
+  uint32_t rec = 0;
+  uint32_t bus_errors = 0;
+  uint32_t rx_missed = 0;
+  uint32_t arb_lost = 0;
+  bool bus_off = false;
+  twai_state_t state = TWAI_STATE_STOPPED;
+};
+
+static CanBusState g_can;
+static gpio_num_t g_tx_pin = CAN_TX_PIN;
+static gpio_num_t g_rx_pin = CAN_RX_PIN;
+
+static void handleCan();
+static bool startTwai();
 
 struct Metrics {
   float soc = NAN;
@@ -128,7 +158,82 @@ static void histJson(String &out, const HistPoint *buf, uint16_t len, uint16_t h
 }
 
 static bool canOk() {
-  return g.twai_ok && g.last_can_ms != 0 && (millis() - g.last_can_ms) < CAN_OK_TIMEOUT_MS;
+  return g.twai_ok && g_can.last_rx_ms != 0 &&
+         (millis() - g_can.last_rx_ms) < CAN_OK_TIMEOUT_MS;
+}
+
+static void rawPushId(uint32_t id) {
+  g_can.last_id = id;
+  g_can.last_ids[g_can.last_id_head] = id;
+  g_can.last_id_head = (uint8_t)((g_can.last_id_head + 1) % RAW_ID_RING);
+  if (g_can.last_id_count < RAW_ID_RING) {
+    g_can.last_id_count++;
+  }
+}
+
+static void pollTwaiErrors() {
+  if (!g_can.installed) {
+    return;
+  }
+  twai_status_info_t st = {};
+  if (twai_get_status_info(&st) != ESP_OK) {
+    return;
+  }
+  g_can.tec = st.tx_error_counter;
+  g_can.rec = st.rx_error_counter;
+  g_can.bus_errors = st.bus_error_count;
+  g_can.rx_missed = st.rx_missed_count;
+  g_can.arb_lost = st.arb_lost_count;
+  g_can.state = st.state;
+  g_can.bus_off = (st.state == TWAI_STATE_BUS_OFF);
+  if (g_can.bus_off) {
+    twai_initiate_recovery();
+  }
+}
+
+static void stopTwai() {
+  if (!g_can.installed) {
+    return;
+  }
+  twai_stop();
+  twai_driver_uninstall();
+  g_can.installed = false;
+  g.twai_ok = false;
+}
+
+static bool startTwai() {
+  stopTwai();
+  g_tx_pin = g_can.pins_swapped ? CAN_RX_PIN : CAN_TX_PIN;
+  g_rx_pin = g_can.pins_swapped ? CAN_TX_PIN : CAN_RX_PIN;
+  const twai_mode_t mode =
+      g_can.listen_only ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL;
+  twai_general_config_t gc = TWAI_GENERAL_CONFIG_DEFAULT(g_tx_pin, g_rx_pin, mode);
+  gc.rx_queue_len = 64;
+  twai_timing_config_t tc;
+  if (g_can.bitrate_kbps == 250) {
+    tc = TWAI_TIMING_CONFIG_250KBITS();
+  } else {
+    tc = TWAI_TIMING_CONFIG_500KBITS();
+  }
+  twai_filter_config_t fc = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&gc, &tc, &fc) != ESP_OK) {
+    Serial.println("TWAI install fail");
+    return false;
+  }
+  if (twai_start() != ESP_OK) {
+    Serial.println("TWAI start fail");
+    twai_driver_uninstall();
+    return false;
+  }
+  g_can.installed = true;
+  g.twai_ok = true;
+  // UDS needs NORMAL + don't auto-spam until we see traffic
+  udsSetAutoPoll(false);
+  Serial.printf("TWAI OK %uk %s TX=GPIO%d(%s) RX=GPIO%d(%s) swap=%d\n",
+                (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
+                (int)g_tx_pin, g_can.pins_swapped ? "D5" : "D4", (int)g_rx_pin,
+                g_can.pins_swapped ? "D4" : "D5", (int)g_can.pins_swapped);
+  return true;
 }
 
 static void jsonNum(String &s, const char *key, float v, int decimals, bool valid) {
@@ -237,9 +342,24 @@ static void handleStatus() {
   j += ",\"age\":";
   j += isnan(g.soc) ? String("null") : String(now - g.soc_ms);
   j += ",\"rx\":";
-  j += g.rx;
+  j += g_can.rx_total;
   j += ",\"interesting\":";
   j += g.interesting;
+  j += ",\"bitrate_kbps\":";
+  j += g_can.bitrate_kbps;
+  j += ",\"can_mode\":\"";
+  j += g_can.listen_only ? "listen" : "normal";
+  j += "\"";
+  j += ",\"last_id\":";
+  j += g_can.rx_total ? String(g_can.last_id) : String("null");
+  j += ",\"tec\":";
+  j += g_can.tec;
+  j += ",\"rec\":";
+  j += g_can.rec;
+  j += ",\"bus_errors\":";
+  j += g_can.bus_errors;
+  j += ",\"bus_off\":";
+  j += g_can.bus_off ? "true" : "false";
   j += ",\"uptime_ms\":";
   j += now;
   j += ",\"cells_uds\":";
@@ -362,6 +482,7 @@ static void initSoftAp() {
 static void initWeb() {
   server.on("/", HTTP_ANY, []() { handleCaptive(); });
   server.on("/api/status", HTTP_ANY, handleStatus);
+  server.on("/api/can", HTTP_ANY, handleCan);
   server.on("/api/history", HTTP_ANY, handleHistory);
   server.on("/api/cells", HTTP_ANY, handleCells);
   server.on("/api/cells/scan", HTTP_ANY, handleCellsScan);
@@ -386,24 +507,94 @@ static void initWeb() {
   Serial.println("HTTP ready http://192.168.4.1/  (/health = ok)");
 }
 
-static bool initTwai() {
-  // NORMAL required to TX UDS; broadcast traffic is still only observed (sparse TX).
-  twai_general_config_t gc =
-      TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
-  gc.rx_queue_len = 64;
-  twai_timing_config_t tc = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t fc = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&gc, &tc, &fc) != ESP_OK) {
-    Serial.println("TWAI install fail");
-    return false;
+static bool initTwai() { return startTwai(); }
+
+static void handleCan() {
+  // Query: /api/can
+  // Toggles: /api/can?bitrate=250|500  /api/can?mode=listen|normal  /api/can?swap=1|0
+  bool reinited = false;
+  if (server.hasArg("bitrate")) {
+    const int br = server.arg("bitrate").toInt();
+    if (br == 250 || br == 500) {
+      g_can.bitrate_kbps = (uint16_t)br;
+      reinited = true;
+    }
   }
-  if (twai_start() != ESP_OK) {
-    Serial.println("TWAI start fail");
-    return false;
+  if (server.hasArg("mode")) {
+    const String m = server.arg("mode");
+    if (m == "listen" || m == "LISTEN") {
+      g_can.listen_only = true;
+      reinited = true;
+    } else if (m == "normal" || m == "NORMAL") {
+      g_can.listen_only = false;
+      reinited = true;
+    }
   }
-  Serial.printf("TWAI OK 500k NORMAL TX=GPIO%d RX=GPIO%d (UDS cells every %lus)\n",
-                (int)CAN_TX_PIN, (int)CAN_RX_PIN, (unsigned long)(UDS_POLL_MS / 1000UL));
-  return true;
+  if (server.hasArg("swap")) {
+    g_can.pins_swapped = server.arg("swap").toInt() != 0;
+    reinited = true;
+  }
+  if (reinited) {
+    startTwai();
+  }
+  pollTwaiErrors();
+
+  String j = "{";
+  j += "\"bitrate_kbps\":";
+  j += g_can.bitrate_kbps;
+  j += ",\"mode\":\"";
+  j += g_can.listen_only ? "listen" : "normal";
+  j += "\",\"swap\":";
+  j += g_can.pins_swapped ? "true" : "false";
+  j += ",\"tx_gpio\":";
+  j += (int)g_tx_pin;
+  j += ",\"rx_gpio\":";
+  j += (int)g_rx_pin;
+  j += ",\"tx_silk\":\"";
+  j += g_can.pins_swapped ? "D5" : "D4";
+  j += "\",\"rx_silk\":\"";
+  j += g_can.pins_swapped ? "D4" : "D5";
+  j += "\",\"rx_total\":";
+  j += g_can.rx_total;
+  j += ",\"rx_ext\":";
+  j += g_can.rx_ext;
+  j += ",\"rx_rtr\":";
+  j += g_can.rx_rtr;
+  j += ",\"last_id\":";
+  j += g_can.rx_total ? String(g_can.last_id) : String("null");
+  j += ",\"last_ids\":[";
+  for (uint8_t n = 0; n < g_can.last_id_count; n++) {
+    // oldest → newest
+    const uint8_t idx =
+        (uint8_t)((g_can.last_id_head + RAW_ID_RING - g_can.last_id_count + n) % RAW_ID_RING);
+    if (n) j += ',';
+    j += "\"0x";
+    char hex[8];
+    snprintf(hex, sizeof(hex), "%03X", (unsigned)g_can.last_ids[idx]);
+    j += hex;
+    j += '"';
+  }
+  j += "],\"tec\":";
+  j += g_can.tec;
+  j += ",\"rec\":";
+  j += g_can.rec;
+  j += ",\"bus_errors\":";
+  j += g_can.bus_errors;
+  j += ",\"rx_missed\":";
+  j += g_can.rx_missed;
+  j += ",\"arb_lost\":";
+  j += g_can.arb_lost;
+  j += ",\"bus_off\":";
+  j += g_can.bus_off ? "true" : "false";
+  j += ",\"state\":";
+  j += (int)g_can.state;
+  j += ",\"age_ms\":";
+  j += g_can.last_rx_ms ? String(millis() - g_can.last_rx_ms) : String("null");
+  j += ",\"can_ok\":";
+  j += canOk() ? "true" : "false";
+  j += ",\"note\":\"ZE1 OBD 6/14 often CAR-CAN behind gateway — Ready/ignition ON. EV-CAN preferred for SOC.\"";
+  j += '}';
+  server.send(200, "application/json", j);
 }
 
 // --- EV-CAN decoders (ZE1 DBC + OVMS / LeafSpy community) ---
@@ -529,26 +720,28 @@ static void decode5C0(const uint8_t *d) {
 }
 
 static void printLine() {
+  pollTwaiErrors();
   Serial.printf(
-      "SOC=%.1f dash=%.1f SOH=%.0f V=%.1f A=%.1f kW=%.2f T=%.1f can=%s rx=%lu\n",
-      isnan(g.soc) ? -1.0f : g.soc, isnan(g.dash_soc) ? -1.0f : g.dash_soc,
-      isnan(g.soh) ? -1.0f : g.soh, isnan(g.pack_v) ? -1.0f : g.pack_v,
-      isnan(g.pack_a) ? -1.0f : g.pack_a, isnan(g.pack_kw) ? -1.0f : g.pack_kw,
-      isnan(g.bat_temp_c) ? -1.0f : g.bat_temp_c, canOk() ? "ok" : "wait",
-      (unsigned long)g.rx);
+      "RX=%lu last=0x%03lX %uk/%s TEC=%lu REC=%lu bus_err=%lu off=%d | SOC=%.1f SOH=%.0f\n",
+      (unsigned long)g_can.rx_total, (unsigned long)g_can.last_id,
+      (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
+      (unsigned long)g_can.tec, (unsigned long)g_can.rec, (unsigned long)g_can.bus_errors,
+      (int)g_can.bus_off, isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh);
 }
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(500);
   Serial.println();
-  Serial.println("LEAF ZE1 EV-CAN full sniffer + SoftAP");
+  Serial.println("LEAF raw CAN sniffer + SoftAP (LISTEN 500k default)");
+  Serial.println("OBD 6=CAN-H 14=CAN-L 4=GND | ESP D4=TX D5=RX | try ignition ON");
   initSoftAp();
   delay(100);
   initWeb();
-  g.twai_ok = initTwai();
   udsInit();
-  Serial.printf("Stations=%u  open http://192.168.4.1/\n", WiFi.softAPgetStationNum());
+  udsSetAutoPoll(false);
+  g.twai_ok = initTwai();
+  Serial.printf("Stations=%u  http://192.168.4.1/  /api/can\n", WiFi.softAPgetStationNum());
 }
 
 void loop() {
@@ -558,17 +751,27 @@ void loop() {
   if (g.twai_ok) {
     twai_message_t msg;
     while (twai_receive(&msg, 0) == ESP_OK) {
-      if (msg.rtr || msg.extd) {
+      g_can.rx_total++;
+      g.rx = g_can.rx_total;
+      g_can.last_rx_ms = millis();
+      g.last_can_ms = g_can.last_rx_ms;
+
+      if (msg.rtr) {
+        g_can.rx_rtr++;
         continue;
       }
-      g.rx++;
-      g.last_can_ms = millis();
+      if (msg.extd) {
+        g_can.rx_ext++;
+        rawPushId(msg.identifier);
+        continue;
+      }
+
       const uint32_t id = msg.identifier;
+      rawPushId(id);
       const uint8_t *d = msg.data;
       const uint8_t n = msg.data_length_code;
 
-      // UDS ISO-TP path (also watches foreign 0x79B)
-      if (id == UDS_TX_ID || id == UDS_RX_ID) {
+      if (!g_can.listen_only && (id == UDS_TX_ID || id == UDS_RX_ID)) {
         udsOnFrame(msg);
       }
 
@@ -622,7 +825,11 @@ void loop() {
   }
 
   const uint32_t now = millis();
-  if (g.twai_ok) {
+  if (g.twai_ok && !g_can.listen_only) {
+    // Enable gentle auto UDS only after we have seen bus traffic
+    if (g_can.rx_total > 0 && !udsAutoPollEnabled()) {
+      udsSetAutoPoll(true);
+    }
     udsTick(now);
     const UdsCells &uc = udsGet();
     if (uc.valid) {

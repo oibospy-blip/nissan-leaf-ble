@@ -32,8 +32,10 @@ struct UdsCells {
 };
 
 void udsInit();
-void udsRequestScan();          // one-shot (also resets timer)
-void udsTick(uint32_t now_ms);  // schedule / timeout
+void udsSetAutoPoll(bool enable);  // false = oneshot only (sniffer-first)
+void udsRequestScan();             // one-shot
+void udsTick(uint32_t now_ms);     // schedule / timeout
 void udsOnFrame(const twai_message_t &msg);
 const UdsCells &udsGet();
 bool udsBusy();
+bool udsAutoPollEnabled();
