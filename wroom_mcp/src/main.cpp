@@ -35,7 +35,7 @@
 #define CAN_ID_5C0 0x5C0
 
 #define HIST_CAPACITY 720
-#define HIST_SAMPLE_MS 5000
+#define HIST_SAMPLE_MS 1000
 #define CAN_OK_TIMEOUT_MS 5000
 #define RAW_ID_RING 16
 
@@ -137,15 +137,16 @@ static void histPush(HistPoint *buf, uint16_t &len, uint16_t &head, float v) {
 }
 
 static void histJson(String &j, const HistPoint *buf, uint16_t len, uint16_t head) {
+  // UI draw() expects [{t,v}, ...] (same as C3 SoftAP), not [[t,v], ...]
   j += '[';
   for (uint16_t n = 0; n < len; n++) {
     const uint16_t i = (uint16_t)((head + HIST_CAPACITY - len + n) % HIST_CAPACITY);
     if (n) j += ',';
-    j += '[';
+    j += "{\"t\":";
     j += buf[i].t_ms;
-    j += ',';
+    j += ",\"v\":";
     j += String(buf[i].v, 2);
-    j += ']';
+    j += '}';
   }
   j += ']';
 }
@@ -290,20 +291,10 @@ static void decode5C0(const uint8_t *d) {
 }
 
 static void sendPortalHtml() {
-  const size_t len = strlen_P(INDEX_HTML);
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  server.setContentLength(len);
-  server.send(200, "text/html; charset=utf-8", "");
-  char buf[513];
-  size_t sent = 0;
-  while (sent < len) {
-    const size_t n = (len - sent > 512) ? 512 : (len - sent);
-    memcpy_P(buf, INDEX_HTML + sent, n);
-    buf[n] = 0;
-    server.sendContent(buf);
-    sent += n;
-    yield();
-  }
+  server.sendHeader("Pragma", "no-cache");
+  // send_P avoids chunked PROGMEM streaming glitches on SoftAP phones
+  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
 }
 
 static void handleCaptive() { sendPortalHtml(); }
@@ -410,6 +401,8 @@ static void handleStatus() {
   j += "\",\"status\":\"";
   j += canOk() ? "ok" : "waiting for CAN";
   j += "\",\"hw\":\"WROOM+MCP2515\"}";
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", j);
 }
 
@@ -446,14 +439,16 @@ static void handleCan() {
   j += g_can.rx_rtr;
   j += ",\"last_id\":";
   j += g_can.rx_total ? String(g_can.last_id) : String("null");
-  j += ",\"recent_ids\":[";
+  j += ",\"last_ids\":[";
   for (uint8_t n = 0; n < g_can.last_id_count; n++) {
     const uint8_t idx =
         (uint8_t)((g_can.last_id_head + RAW_ID_RING - g_can.last_id_count + n) % RAW_ID_RING);
     if (n) j += ',';
+    j += "\"0x";
     char hex[8];
-    snprintf(hex, sizeof(hex), "\"%03X\"", (unsigned)g_can.last_ids[idx]);
+    snprintf(hex, sizeof(hex), "%03X", (unsigned)g_can.last_ids[idx]);
     j += hex;
+    j += '"';
   }
   j += "],\"tec\":";
   j += g_can.tec;
@@ -466,6 +461,8 @@ static void handleCan() {
   j += ",\"can_ok\":";
   j += canOk() ? "true" : "false";
   j += ",\"note\":\"MCP2515 8MHz · car: 120Ω jumper OFF on OBD\"}";
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", j);
 }
 
@@ -590,6 +587,8 @@ static void handleHistory() {
   j += ",\"temp\":";
   histJson(j, g_tmp_hist, g_tmp_len, g_tmp_head);
   j += '}';
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", j);
 }
 

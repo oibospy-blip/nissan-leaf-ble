@@ -143,17 +143,26 @@ const S=1500,H=5000,C=5000; let hist={soc:[],current:[],temp:[]}, cells=[];
 const $=id=>document.getElementById(id);
 function age(ms){if(ms==null)return 'no data'; if(ms<2000)return 'just now'; if(ms<60000)return Math.round(ms/1000)+'s ago'; return Math.round(ms/60000)+'m ago';}
 function n(v,d,u){return v==null||v===undefined?'—':Number(v).toFixed(d)+(u||'');}
+function normPts(series){
+  if(!series||!series.length)return [];
+  return series.map(pt=>{
+    if(pt&&typeof pt==='object'&&!Array.isArray(pt)) return {t:+pt.t,v:+pt.v};
+    if(Array.isArray(pt)) return {t:+pt[0],v:+pt[1]};
+    return null;
+  }).filter(p=>p&&isFinite(p.t)&&isFinite(p.v));
+}
 function draw(id,series,color,ymin,ymax,unit){
   const c=$(id),ctx=c.getContext('2d'),W=c.width,H=c.height,p={l:40,r:10,t:12,b:22};
   ctx.clearRect(0,0,W,H); ctx.fillStyle='#121812'; ctx.fillRect(0,0,W,H);
   ctx.strokeStyle='#243024'; ctx.fillStyle='#6f7f6c'; ctx.font='11px sans-serif'; ctx.lineWidth=1;
   const spanY=ymax-ymin||1;
   for(let i=0;i<=4;i++){const v=ymin+spanY*i/4,y=p.t+(1-i/4)*(H-p.t-p.b); ctx.beginPath();ctx.moveTo(p.l,y);ctx.lineTo(W-p.r,y);ctx.stroke();ctx.fillText(v.toFixed(0)+unit,2,y+3);}
-  if(!series||series.length<2){ctx.fillStyle='#8a9a86';ctx.fillText('Waiting for samples…',p.l+8,H/2);return;}
-  const t0=series[0].t,t1=series[series.length-1].t,span=Math.max(1,t1-t0);
+  const pts=normPts(series);
+  if(pts.length<2){ctx.fillStyle='#8a9a86';ctx.fillText(pts.length?'Need 1 more sample…':'Waiting for samples…',p.l+8,H/2);return;}
+  const t0=pts[0].t,t1=pts[pts.length-1].t,span=Math.max(1,t1-t0);
   const x=t=>p.l+((t-t0)/span)*(W-p.l-p.r), y=v=>p.t+(1-(Math.min(ymax,Math.max(ymin,v))-ymin)/spanY)*(H-p.t-p.b);
   ctx.strokeStyle=color; ctx.lineWidth=2; ctx.beginPath();
-  series.forEach((pt,i)=>{const X=x(pt.t),Y=y(pt.v); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y);}); ctx.stroke();
+  pts.forEach((pt,i)=>{const X=x(pt.t),Y=y(pt.v); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y);}); ctx.stroke();
 }
 function drawCells(arr,minv,maxv){
   const c=$('cCells'),ctx=c.getContext('2d'),W=c.width,H=c.height,p={l:8,r:8,t:18,b:14};
@@ -177,14 +186,15 @@ async function rawCan(){
   try{
     const j=await (await fetch('/api/can')).json();
     const ok=!!j.can_ok;
-    $('rawBadge').textContent='RX '+j.rx_total;
+    const ids=j.last_ids||j.recent_ids||[];
+    $('rawBadge').textContent='RX '+(j.rx_total!=null?j.rx_total:0);
     $('rawBadge').className='badge '+(ok?'ok':'wait');
     $('rawMeta').textContent=(j.mode||'?').toUpperCase()+' · '+j.bitrate_kbps+' kbps · '+j.tx_silk+'=TX '+j.rx_silk+'=RX'+(j.swap?' (swapped)':'');
-    $('rawRx').textContent=j.rx_total+' / '+(j.last_id!=null?('0x'+Number(j.last_id).toString(16).toUpperCase()):'—');
-    $('rawIds').textContent=(j.last_ids&&j.last_ids.length)?j.last_ids.join(' '):'—';
-    $('rawErr').textContent=j.tec+' / '+j.rec+' / '+j.bus_errors;
+    $('rawRx').textContent=(j.rx_total!=null?j.rx_total:0)+' / '+(j.last_id!=null?('0x'+Number(j.last_id).toString(16).toUpperCase()):'—');
+    $('rawIds').textContent=ids.length?ids.join(' '):'—';
+    $('rawErr').textContent=(j.tec!=null?j.tec:'?')+' / '+(j.rec!=null?j.rec:'?')+' / '+(j.bus_errors!=null?j.bus_errors:'?');
     $('rawOff').textContent=j.bus_off?'YES':'no';
-  }catch(e){}
+  }catch(e){$('rawBadge').textContent='API fail';$('rawBadge').className='badge wait';$('rawMeta').textContent='Open http://192.168.4.1/ (not captive sheet)';}
 }
 async function status(){
   try{
@@ -215,7 +225,7 @@ async function status(){
     $('canBadge').textContent=j.can_ok?'CAN: ok':'CAN: waiting';
     $('canBadge').className='badge '+(j.can_ok?'ok':'wait');
     $('statusTxt').textContent=(j.status||'')+(j.uds_status?' · uds '+j.uds_status:'');
-  }catch(e){$('canBadge').textContent='link error';$('canBadge').className='badge wait';}
+  }catch(e){$('canBadge').textContent='API fail';$('canBadge').className='badge wait';$('statusTxt').textContent='Open http://192.168.4.1/ in Safari/Chrome';}
 }
 async function history(){
   try{hist=await (await fetch('/api/history')).json();
