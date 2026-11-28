@@ -43,8 +43,8 @@ struct HistPoint {
 
 struct CanBusState {
   uint16_t bitrate_kbps = 500;
-  bool listen_only = true;  // sniffer-first
-  bool pins_swapped = false;
+  bool listen_only = false;   // bench default NORMAL (ACK); SoftAP / Serial L → LISTEN
+  bool pins_swapped = true;   // bench: TX=D5 RX=D4 (matches many SN65HVD230 wiring)
   bool installed = false;
   uint32_t rx_total = 0;
   uint32_t rx_ext = 0;
@@ -853,8 +853,8 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(500);
   Serial.println();
-  Serial.println("LEAF raw CAN sniffer + SoftAP (LISTEN 500k default)");
-  Serial.println("OBD 6=CAN-H 14=CAN-L 4=GND | ESP D4=TX D5=RX | try ignition ON");
+  Serial.println("LEAF raw CAN sniffer + SoftAP (NORMAL 500k + swap=1 bench default)");
+  Serial.println("Bench: TX=D5 RX=D4 | Serial: N=normal L=listen S=toggle swap");
   logsBegin();
   scanSetTwaiApply(applyTwaiParams);
   initSoftAp();
@@ -945,6 +945,22 @@ void loop() {
         default:
           break;
       }
+    }
+  }
+
+  // Serial force (bench): N=NORMAL L=LISTEN S=toggle TX/RX swap
+  while (Serial.available()) {
+    const char c = (char)Serial.read();
+    if (c == 'N' || c == 'n') {
+      applyTwaiParams(g_can.bitrate_kbps, false, g_can.pins_swapped);
+      Serial.println("Serial -> NORMAL");
+    } else if (c == 'L' || c == 'l') {
+      applyTwaiParams(g_can.bitrate_kbps, true, g_can.pins_swapped);
+      Serial.println("Serial -> LISTEN");
+    } else if (c == 'S' || c == 's') {
+      applyTwaiParams(g_can.bitrate_kbps, g_can.listen_only, !g_can.pins_swapped);
+      Serial.printf("Serial -> swap=%d TX=%s RX=%s\n", (int)g_can.pins_swapped,
+                    g_can.pins_swapped ? "D5" : "D4", g_can.pins_swapped ? "D4" : "D5");
     }
   }
 
