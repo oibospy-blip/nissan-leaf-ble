@@ -6,7 +6,9 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<meta http-equiv="Cache-Control" content="no-store"/>
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0"/>
+<meta http-equiv="Pragma" content="no-cache"/>
+<meta http-equiv="Expires" content="0"/>
 <title>LEAF</title>
 <style>
 :root{--bg:#0f1410;--panel:#182019;--ink:#e8f0e4;--muted:#8a9a86;--soc:#6dbf6a;--soh:#c4b06a;--amp:#6aa7c4;--tmp:#c48a6a;--wait:#c47a5a;--line:#2a352c;--ok:#9fd89a}
@@ -45,7 +47,7 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
       <h2 style="margin:0">Raw CAN sniffer</h2>
       <span class="badge wait" id="rawBadge">RX 0</span>
     </div>
-    <div class="meta" id="rawMeta">LISTEN · 500 kbps · D4=TX D5=RX · waiting for any frame</div>
+    <div class="meta" id="rawMeta">NORMAL · 500 kbps · waiting for any frame</div>
     <div class="kv"><span>RX total / last ID</span><span id="rawRx">0 / —</span></div>
     <div class="kv"><span>Recent IDs</span><span id="rawIds" style="font-size:.75rem;word-break:break-all">—</span></div>
     <div class="kv"><span>TEC / REC / bus_err</span><span id="rawErr">0 / 0 / 0</span></div>
@@ -137,10 +139,11 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
   <div class="card"><h2>Pack current (A)</h2><canvas id="cCur" width="800" height="180"></canvas></div>
   <div class="card"><h2>Pack temperature (°C)</h2><canvas id="cTmp" width="800" height="180"></canvas></div>
 </div>
-<p class="foot">Main page · section “Cell pairs (UDS 0x79B / 96×)” · also http://192.168.4.1/#cells</p>
+<p class="foot">build 20261128c · NORMAL boot · http://192.168.4.1/?v=20261128c</p>
 <script>
-const S=1500,H=5000,C=5000; let hist={soc:[],current:[],temp:[]}, cells=[];
+const S=1500,H=5000,C=5000,V='?v=20261128c'; let hist={soc:[],current:[],temp:[]}, cells=[];
 const $=id=>document.getElementById(id);
+const api=p=>fetch(p+(p.indexOf('?')>=0?'&':'?')+'v=20261128c',{cache:'no-store'});
 function age(ms){if(ms==null)return 'no data'; if(ms<2000)return 'just now'; if(ms<60000)return Math.round(ms/1000)+'s ago'; return Math.round(ms/60000)+'m ago';}
 function n(v,d,u){return v==null||v===undefined?'—':Number(v).toFixed(d)+(u||'');}
 function normPts(series){
@@ -184,7 +187,7 @@ function drawCells(arr,minv,maxv){
 }
 async function rawCan(){
   try{
-    const j=await (await fetch('/api/can')).json();
+    const j=await (await api('/api/can')).json();
     const ok=!!j.can_ok;
     const ids=j.last_ids||j.recent_ids||[];
     $('rawBadge').textContent='RX '+(j.rx_total!=null?j.rx_total:0);
@@ -194,11 +197,11 @@ async function rawCan(){
     $('rawIds').textContent=ids.length?ids.join(' '):'—';
     $('rawErr').textContent=(j.tec!=null?j.tec:'?')+' / '+(j.rec!=null?j.rec:'?')+' / '+(j.bus_errors!=null?j.bus_errors:'?');
     $('rawOff').textContent=j.bus_off?'YES':'no';
-  }catch(e){$('rawBadge').textContent='API fail';$('rawBadge').className='badge wait';$('rawMeta').textContent='Open http://192.168.4.1/ (not captive sheet)';}
+  }catch(e){$('rawBadge').textContent='API fail';$('rawBadge').className='badge wait';$('rawMeta').textContent='Open http://192.168.4.1/?v=20261128c (not captive sheet)';}
 }
 async function status(){
   try{
-    const j=await (await fetch('/api/status')).json();
+    const j=await (await api('/api/status')).json();
     $('soc').textContent=j.soc_valid?Number(j.soc).toFixed(1)+'%':'—';
     $('soh').textContent=j.soh_valid?Math.round(j.soh)+'%':'—';
     $('socMeta').textContent=j.soc_valid?('updated '+age(j.soc_age_ms)):'waiting for CAN';
@@ -225,10 +228,10 @@ async function status(){
     $('canBadge').textContent=j.can_ok?'CAN: ok':'CAN: waiting';
     $('canBadge').className='badge '+(j.can_ok?'ok':'wait');
     $('statusTxt').textContent=(j.status||'')+(j.uds_status?' · uds '+j.uds_status:'');
-  }catch(e){$('canBadge').textContent='API fail';$('canBadge').className='badge wait';$('statusTxt').textContent='Open http://192.168.4.1/ in Safari/Chrome';}
+  }catch(e){$('canBadge').textContent='API fail';$('canBadge').className='badge wait';$('statusTxt').textContent='Open http://192.168.4.1/?v=20261128c in Safari/Chrome';}
 }
 async function history(){
-  try{hist=await (await fetch('/api/history')).json();
+  try{hist=await (await api('/api/history')).json();
     draw('cSoc',hist.soc,'#6dbf6a',0,100,'%');
     draw('cCur',hist.current,'#6aa7c4',-200,200,'A');
     draw('cTmp',hist.temp,'#c48a6a',-20,60,'°');
@@ -236,7 +239,7 @@ async function history(){
 }
 async function cells(){
   try{
-    const j=await (await fetch('/api/cells')).json();
+    const j=await (await api('/api/cells')).json();
     cells=j.cells||[];
     drawCells(cells,j.min_mv,j.max_mv);
     const next=j.next_poll_ms!=null?Math.round(j.next_poll_ms/1000)+'s':'?';
@@ -253,20 +256,20 @@ async function cells(){
 }
 $('scanBtn').onclick=async()=>{
   $('scanBtn').disabled=true; $('cellMeta').textContent='Scan queued…';
-  try{await fetch('/api/can?mode=normal'); await fetch('/api/cells/scan');}catch(e){}
+  try{await api('/api/can?mode=normal'); await api('/api/cells/scan');}catch(e){}
   setTimeout(()=>{$('scanBtn').disabled=false;cells();rawCan();},1500);
 };
-async function canSet(q){try{await fetch('/api/can?'+q); rawCan();}catch(e){}}
+async function canSet(q){try{await api('/api/can?'+q); rawCan();}catch(e){}}
 $('btn500').onclick=()=>canSet('bitrate=500');
 $('btn250').onclick=()=>canSet('bitrate=250');
 $('btnListen').onclick=()=>canSet('mode=listen');
 $('btnNormal').onclick=()=>canSet('mode=normal');
 $('btnSwap').onclick=async()=>{
-  try{const j=await (await fetch('/api/can')).json(); await canSet('swap='+(j.swap?0:1));}catch(e){}
+  try{const j=await (await api('/api/can')).json(); await canSet('swap='+(j.swap?0:1));}catch(e){}
 };
 async function pollScan(){
   try{
-    const j=await (await fetch('/api/scan')).json();
+    const j=await (await api('/api/scan')).json();
     $('scanBadge').textContent=j.status||'idle';
     $('scanBadge').className='badge '+(j.busy?'ok':'wait');
     $('scanMeta').textContent=j.busy
@@ -279,7 +282,7 @@ async function pollScan(){
 }
 async function startScan(br,mode,swap){
   $('scanBadge').textContent='starting';
-  try{await fetch('/api/scan?bitrate='+br+'&mode='+mode+'&swap='+swap+'&seconds=8');}catch(e){}
+  try{await api('/api/scan?bitrate='+br+'&mode='+mode+'&swap='+swap+'&seconds=8');}catch(e){}
   pollScan(); refreshLogs();
 }
 document.querySelectorAll('[data-scan]').forEach(btn=>{
@@ -287,18 +290,18 @@ document.querySelectorAll('[data-scan]').forEach(btn=>{
 });
 async function refreshLogs(){
   try{
-    const j=await (await fetch('/api/logs')).json();
+    const j=await (await api('/api/logs')).json();
     const box=$('logList');
     if(!j.files||!j.files.length){box.textContent='No logs yet — run a timed scan.';return;}
     box.innerHTML=j.files.map(f=>{
       const n=f.name||'';
       return '<div class="kv"><span>'+n+' ('+f.size+' B)</span><span>'+
-        '<a class="toplink" href="/api/log?name='+encodeURIComponent(n)+'">Download</a> · '+
+        '<a class="toplink" href="/api/log?name='+encodeURIComponent(n)+V+'">Download</a> · '+
         '<a class="toplink" href="#" data-del="'+n+'">Delete</a></span></div>';
     }).join('');
     box.querySelectorAll('[data-del]').forEach(a=>{
       a.onclick=async(ev)=>{ev.preventDefault();
-        await fetch('/api/log/delete?name='+encodeURIComponent(a.getAttribute('data-del')));
+        await api('/api/log/delete?name='+encodeURIComponent(a.getAttribute('data-del')));
         refreshLogs();};
     });
   }catch(e){$('logList').textContent='Logs unavailable';}

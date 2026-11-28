@@ -7,3 +7,8 @@
 .DS_Store
 
 src/idf_component.yml
+
+# LEAF BLE artifacts
+dist/*.apk
+leaf_ble/build/
+leaf_ble/.dart_tool/

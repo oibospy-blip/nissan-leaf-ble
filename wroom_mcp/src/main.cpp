@@ -1,9 +1,9 @@
 /**
- * LEAF SoftAP on ESP32-WROOM-32 + MCP2515 (8 MHz)
+ * LEAF SoftAP + BLE NUS on ESP32-WROOM-32 + MCP2515 (8 MHz)
  * WiFi: LEAF / 12345678 → http://192.168.4.1/
+ * BLE: "LEAF" Nordic UART — 1 Hz SOC/SOH/RX/V/A/IDS (phone app / nRF Connect)
  * SPI: CS=5 SCK=18 MISO=19 MOSI=23 INT=4 (optional)
- * Car default: LISTEN @ 500 kbps. SoftAP → NORMAL for UDS.
- * MCP 120 Ω jumper: OFF on car OBD (bus already terminated).
+ * Bench default: NORMAL @ 500 kbps. MCP 120 Ω jumper OFF on car OBD.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -15,6 +15,7 @@
 #include "web_page.h"
 #include "uds_cells.h"
 #include "can_logs.h"
+#include "ble_nus.h"
 
 #define PIN_CS 5
 #define PIN_SCK 18
@@ -54,7 +55,7 @@ struct HistPoint {
 
 struct CanBusState {
   uint16_t bitrate_kbps = 500;
-  bool listen_only = true;  // car-safe sniff default
+  bool listen_only = false;  // bench SoftAP: NORMAL so phone works without tap
   bool pins_swapped = false;  // N/A on MCP module (SPI fixed)
   bool installed = false;
   uint32_t rx_total = 0;
@@ -291,8 +292,9 @@ static void decode5C0(const uint8_t *d) {
 }
 
 static void sendPortalHtml() {
-  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
   server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "0");
   // send_P avoids chunked PROGMEM streaming glitches on SoftAP phones
   server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
 }
@@ -402,7 +404,8 @@ static void handleStatus() {
   j += canOk() ? "ok" : "waiting for CAN";
   j += "\",\"hw\":\"WROOM+MCP2515\"}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
   server.send(200, "application/json", j);
 }
 
@@ -462,7 +465,8 @@ static void handleCan() {
   j += canOk() ? "true" : "false";
   j += ",\"note\":\"MCP2515 8MHz · car: 120Ω jumper OFF on OBD\"}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
   server.send(200, "application/json", j);
 }
 
@@ -588,7 +592,8 @@ static void handleHistory() {
   histJson(j, g_tmp_hist, g_tmp_len, g_tmp_head);
   j += '}';
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
   server.send(200, "application/json", j);
 }
 
@@ -646,8 +651,9 @@ void setup() {
   initSoftAp();
   delay(100);
   initWeb();
+  bleBegin("LEAF");
   g.twai_ok = startCan();
-  Serial.printf("Stations=%u  SoftAP LEAF / 12345678\n", WiFi.softAPgetStationNum());
+  Serial.printf("Stations=%u  SoftAP LEAF / 12345678 + BLE NUS\n", WiFi.softAPgetStationNum());
 }
 
 void loop() {
@@ -758,12 +764,34 @@ void loop() {
 
   if ((now - g_last_print_ms) >= 1000) {
     g_last_print_ms = now;
-    Serial.printf("RX=%lu last=0x%03lX %uk/%s TEC=%lu REC=%lu | SOC=%.1f SOH=%.0f AP=%u\n",
+    // Compact NUS line for phone chart app (MTU usually >=100 after connect)
+    char ids[48] = {0};
+    size_t idpos = 0;
+    const uint8_t nshow = g_can.last_id_count < 6 ? g_can.last_id_count : 6;
+    for (uint8_t n = 0; n < nshow; n++) {
+      const uint8_t idx =
+          (uint8_t)((g_can.last_id_head + RAW_ID_RING - nshow + n) % RAW_ID_RING);
+      char hex[8];
+      snprintf(hex, sizeof(hex), "%s%03X", idpos ? "," : "",
+               (unsigned)g_can.last_ids[idx]);
+      const size_t hl = strlen(hex);
+      if (idpos + hl + 1 >= sizeof(ids)) break;
+      memcpy(ids + idpos, hex, hl + 1);
+      idpos += hl;
+    }
+    char ble_line[160];
+    snprintf(ble_line, sizeof(ble_line),
+             "SOC=%.1f SOH=%.0f RX=%lu V=%.1f A=%.1f IDS=%s",
+             isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh,
+             (unsigned long)g_can.rx_total, isnan(g.pack_v) ? -1.0f : g.pack_v,
+             isnan(g.pack_a) ? -999.0f : g.pack_a, ids[0] ? ids : "-");
+    bleNotifyLine(ble_line);
+    Serial.printf("RX=%lu last=0x%03lX %uk/%s TEC=%lu REC=%lu | SOC=%.1f SOH=%.0f AP=%u BLE=%u\n",
                   (unsigned long)g_can.rx_total, (unsigned long)g_can.last_id,
                   (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
                   (unsigned long)g_can.tec, (unsigned long)g_can.rec,
                   isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh,
-                  WiFi.softAPgetStationNum());
+                  WiFi.softAPgetStationNum(), bleConnected() ? 1u : 0u);
   }
   if ((now - g_last_ap_ms) >= 10000) {
     g_last_ap_ms = now;
