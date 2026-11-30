@@ -47,7 +47,7 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
       <h2 style="margin:0">Raw CAN sniffer</h2>
       <span class="badge wait" id="rawBadge">RX 0</span>
     </div>
-    <div class="meta" id="rawMeta">NORMAL · 500 kbps · waiting for any frame</div>
+    <div class="meta" id="rawMeta">LISTEN · 500 kbps · waiting for any frame</div>
     <div class="kv"><span>RX total / last ID</span><span id="rawRx">0 / —</span></div>
     <div class="kv"><span>Recent IDs</span><span id="rawIds" style="font-size:.75rem;word-break:break-all">—</span></div>
     <div class="kv"><span>TEC / REC / bus_err</span><span id="rawErr">0 / 0 / 0</span></div>
@@ -139,11 +139,11 @@ canvas{width:100%;height:180px;display:block;background:#121812;border-radius:10
   <div class="card"><h2>Pack current (A)</h2><canvas id="cCur" width="800" height="180"></canvas></div>
   <div class="card"><h2>Pack temperature (°C)</h2><canvas id="cTmp" width="800" height="180"></canvas></div>
 </div>
-<p class="foot">build 20261128c · NORMAL boot · http://192.168.4.1/?v=20261128c</p>
+<p class="foot">build 20261129a · LISTEN boot · http://192.168.4.1/?v=20261129a</p>
 <script>
-const S=1500,H=5000,C=5000,V='?v=20261128c'; let hist={soc:[],current:[],temp:[]}, cells=[];
+const S=1500,H=5000,C=5000,V='?v=20261129a'; let hist={soc:[],current:[],temp:[]}, cells=[];
 const $=id=>document.getElementById(id);
-const api=p=>fetch(p+(p.indexOf('?')>=0?'&':'?')+'v=20261128c',{cache:'no-store'});
+const api=p=>fetch(p+(p.indexOf('?')>=0?'&':'?')+'v=20261129a',{cache:'no-store'});
 function age(ms){if(ms==null)return 'no data'; if(ms<2000)return 'just now'; if(ms<60000)return Math.round(ms/1000)+'s ago'; return Math.round(ms/60000)+'m ago';}
 function n(v,d,u){return v==null||v===undefined?'—':Number(v).toFixed(d)+(u||'');}
 function normPts(series){
@@ -192,12 +192,12 @@ async function rawCan(){
     const ids=j.last_ids||j.recent_ids||[];
     $('rawBadge').textContent='RX '+(j.rx_total!=null?j.rx_total:0);
     $('rawBadge').className='badge '+(ok?'ok':'wait');
-    $('rawMeta').textContent=(j.mode||'?').toUpperCase()+' · '+j.bitrate_kbps+' kbps · '+j.tx_silk+'=TX '+j.rx_silk+'=RX'+(j.swap?' (swapped)':'');
+    $('rawMeta').textContent=(j.mode||'?').toUpperCase()+' · '+j.bitrate_kbps+' kbps · '+j.tx_silk+'=TX '+j.rx_silk+'=RX'+(j.swap?' (swapped)':'')+(j.ever_rx?'':' · if this stays at RX 0 on ZE1 OBD, try 250k LISTEN or EV-CAN tap');
     $('rawRx').textContent=(j.rx_total!=null?j.rx_total:0)+' / '+(j.last_id!=null?('0x'+Number(j.last_id).toString(16).toUpperCase()):'—');
     $('rawIds').textContent=ids.length?ids.join(' '):'—';
     $('rawErr').textContent=(j.tec!=null?j.tec:'?')+' / '+(j.rec!=null?j.rec:'?')+' / '+(j.bus_errors!=null?j.bus_errors:'?');
     $('rawOff').textContent=j.bus_off?'YES':'no';
-  }catch(e){$('rawBadge').textContent='API fail';$('rawBadge').className='badge wait';$('rawMeta').textContent='Open http://192.168.4.1/?v=20261128c (not captive sheet)';}
+  }catch(e){$('rawBadge').textContent='API fail';$('rawBadge').className='badge wait';$('rawMeta').textContent='Open http://192.168.4.1/?v=20261129a (not captive sheet)';}
 }
 async function status(){
   try{

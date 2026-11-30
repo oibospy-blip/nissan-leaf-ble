@@ -1,9 +1,10 @@
 /**
  * LEAF SoftAP + BLE NUS on ESP32-WROOM-32 + MCP2515 (8 MHz)
- * WiFi: LEAF / 12345678 → http://192.168.4.1/
+ * WiFi: LEAF / 12345678 → http://192.168.4.1/  (off when LEAF_BLE_ONLY=1)
  * BLE: "LEAF" Nordic UART — 1 Hz SOC/SOH/RX/V/A/IDS (phone app / nRF Connect)
  * SPI: CS=5 SCK=18 MISO=19 MOSI=23 INT=4 (optional)
  * Bench default: NORMAL @ 500 kbps. MCP 120 Ω jumper OFF on car OBD.
+ * APK path: pio run -e esp32dev_ble -t upload  (SoftAP OFF — BT coexistence)
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -16,6 +17,11 @@
 #include "uds_cells.h"
 #include "can_logs.h"
 #include "ble_nus.h"
+#include "obd_ze1.h"
+
+#ifndef LEAF_BLE_ONLY
+#define LEAF_BLE_ONLY 0
+#endif
 
 #define PIN_CS 5
 #define PIN_SCK 18
@@ -55,7 +61,7 @@ struct HistPoint {
 
 struct CanBusState {
   uint16_t bitrate_kbps = 500;
-  bool listen_only = false;  // bench SoftAP: NORMAL so phone works without tap
+  bool listen_only = true;  // car-first default: passive sniff on OBD/EV-CAN
   bool pins_swapped = false;  // N/A on MCP module (SPI fixed)
   bool installed = false;
   uint32_t rx_total = 0;
@@ -74,6 +80,7 @@ struct CanBusState {
 
 struct Metrics {
   float soc = NAN, dash_soc = NAN, soh = NAN;
+  float hx = NAN, ah = NAN, ah_rem = NAN, speed_kmh = NAN;
   uint16_t gids = 0;
   bool gids_valid = false;
   float pack_v = NAN, pack_a = NAN, pack_kw = NAN;
@@ -102,6 +109,7 @@ static uint32_t g_last_ap_ms = 0;
 
 static bool startCan();
 static bool applyCanParams(uint16_t br, bool listen, bool swap);
+static void handleBleCommand(const char *line);
 static bool mcpSend(uint32_t id, const uint8_t data[8]);
 static void handleCan();
 static void handleScan();
@@ -180,24 +188,53 @@ static bool mcpSend(uint32_t id, const uint8_t data[8]) {
 }
 
 static bool startCan() {
+  pinMode(PIN_CS, OUTPUT);
+  digitalWrite(PIN_CS, HIGH);
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);
+  delay(50);
+  // Hardware-ish reset pulse on CS then SPI reset via mcp_can begin retries
+  digitalWrite(PIN_CS, LOW);
+  delay(1);
+  digitalWrite(PIN_CS, HIGH);
+  delay(10);
   const INT8U speed = (g_can.bitrate_kbps == 250) ? CAN_250KBPS : CAN_500KBPS;
-  if (CAN.begin(MCP_ANY, speed, MCP_8MHZ) != CAN_OK) {
-    Serial.println("MCP2515 begin FAIL");
+  bool ok = false;
+  INT8U crystal = MCP_8MHZ;
+  // Prefer 8 MHz (this module); fall back to 16 MHz if SPI answers but clock select fails
+  const INT8U crystals[2] = {MCP_8MHZ, MCP_16MHZ};
+  for (INT8U ci = 0; ci < 2 && !ok; ci++) {
+    crystal = crystals[ci];
+    for (int i = 0; i < 3; i++) {
+      if (CAN.begin(MCP_ANY, speed, crystal) == CAN_OK) {
+        ok = true;
+        break;
+      }
+      Serial.printf("MCP begin fail try xtal=%uMHz #%d\n", crystal == MCP_8MHZ ? 8 : 16, i + 1);
+      delay(40);
+    }
+  }
+  if (!ok) {
+    Serial.println("MCP2515 begin FAIL — SPI dead? CS=5 SCK=18 MISO=19 MOSI=23, module 5V+GND, 8MHz quartz");
     g_can.installed = false;
     g.twai_ok = false;
     return false;
   }
+  if (crystal == MCP_16MHZ) Serial.println("WARN: MCP answered only with MCP_16MHZ");
   CAN.setMode(g_can.listen_only ? MCP_LISTENONLY : MCP_NORMAL);
   g_can.installed = true;
   g.twai_ok = true;
   Serial.printf("MCP OK %uk %s CS=%u (8MHz)\n", (unsigned)g_can.bitrate_kbps,
                 g_can.listen_only ? "LISTEN" : "NORMAL", PIN_CS);
+  if (g_can.listen_only) {
+    Serial.println("Car test hint: 500k LISTEN; ZE1 stock OBD is often silent until OBD/UDS poll");
+  }
   return true;
 }
 
 static bool applyCanParams(uint16_t br, bool listen, bool swap) {
   (void)swap;  // SPI fixed; pin-swap N/A
+  const bool need_full_init =
+      !g_can.installed || !g.twai_ok || (g_can.bitrate_kbps != br);
   g_can.bitrate_kbps = br;
   g_can.listen_only = listen;
   g_can.rx_total = 0;
@@ -208,7 +245,71 @@ static bool applyCanParams(uint16_t br, bool listen, bool swap) {
   g_can.last_id = 0;
   g_can.last_rx_ms = 0;
   g.rx = 0;
+  g.interesting = 0;
+  // Mode-only changes: avoid full MCP begin (was failing and leaving twai_ok=false)
+  if (!need_full_init && g_can.installed) {
+    CAN.setMode(listen ? MCP_LISTENONLY : MCP_NORMAL);
+    Serial.printf("MCP mode -> %uk %s\n", (unsigned)br, listen ? "LISTEN" : "NORMAL");
+    return true;
+  }
   return startCan();
+}
+
+static void resetRawCounters() {
+  g_can.rx_total = 0;
+  g_can.rx_ext = 0;
+  g_can.rx_rtr = 0;
+  g_can.last_id_count = 0;
+  g_can.last_id_head = 0;
+  g_can.last_id = 0;
+  g_can.last_rx_ms = 0;
+  g_can.tec = 0;
+  g_can.rec = 0;
+  g_can.bus_errors = 0;
+  g_can.bus_off = false;
+  g.rx = 0;
+  g.interesting = 0;
+  Serial.println("BLE/serial reset raw counters");
+}
+
+static void handleBleCommand(const char *line) {
+  if (!line || !line[0]) return;
+  String cmd(line);
+  cmd.trim();
+  cmd.toUpperCase();
+  Serial.printf("BLE RX cmd: %s\n", cmd.c_str());
+
+  if (cmd == "LISTEN" || cmd == "500" || cmd == "CAN 500" || cmd == "CAN 500 LISTEN" ||
+      cmd == "500 LISTEN") {
+    applyCanParams(500, true, false);
+    return;
+  }
+  if (cmd == "NORMAL" || cmd == "CAN 500 NORMAL" || cmd == "500 NORMAL") {
+    applyCanParams(500, false, false);
+    return;
+  }
+  if (cmd == "RESET" || cmd == "CLR" || cmd == "CLEAR") {
+    resetRawCounters();
+    return;
+  }
+  if (cmd == "UDS" || cmd == "CELLS") {
+    // Keep cell-pair group 21 02 as a separate Field control
+    if (g_can.listen_only) applyCanParams(500, false, false);
+    udsRequestScan();
+    return;
+  }
+  if (cmd == "OBD" || cmd == "OBD ON" || cmd == "POLL" || cmd == "SCAN") {
+    // LeafSpy-style ZE1 OBD: meter + LBC 21 01/04/61 + VCM 22 121A speed
+    if (g_can.listen_only) applyCanParams(500, false, false);
+    obdSetEnabled(true);
+    obdRequestNow();
+    return;
+  }
+  if (cmd == "OBD OFF") {
+    obdSetEnabled(false);
+    return;
+  }
+  Serial.println("BLE cmd ? Use: LISTEN, NORMAL, RESET, UDS, OBD (500k only)");
 }
 
 static void decode1DB(const uint8_t *d) {
@@ -307,6 +408,14 @@ static void sendRedirectRoot() {
 
 static void handleStatus() {
   const uint32_t now = millis();
+  const bool ok = canOk();
+  const bool ever_rx = g_can.rx_total > 0;
+  const bool car_silent = !ok && !ever_rx && now > 15000;
+  const char *status_txt =
+      ok ? "ok"
+         : (car_silent
+                ? "silent bus @500k: ZE1 OBD gatewayed — use OBD poll (NORMAL) while READY"
+                : "waiting for CAN");
   String j;
   j.reserve(900);
   j = '{';
@@ -373,7 +482,7 @@ static void handleStatus() {
   j += ',';
   jsonNum(j, "inv_c", g.inv_c, 1, !isnan(g.inv_c));
   j += ",\"can_ok\":";
-  j += canOk() ? "true" : "false";
+  j += ok ? "true" : "false";
   j += ",\"age\":";
   j += isnan(g.soc) ? String("null") : String(now - g.soc_ms);
   j += ",\"rx\":";
@@ -396,12 +505,14 @@ static void handleStatus() {
   j += g_can.bus_off ? "true" : "false";
   j += ",\"uptime_ms\":";
   j += now;
+  j += ",\"ever_rx\":";
+  j += ever_rx ? "true" : "false";
   j += ",\"cells_uds\":";
   j += udsGet().valid ? "true" : "false";
   j += ",\"uds_status\":\"";
   j += udsGet().status ? udsGet().status : "idle";
   j += "\",\"status\":\"";
-  j += canOk() ? "ok" : "waiting for CAN";
+  j += status_txt;
   j += "\",\"hw\":\"WROOM+MCP2515\"}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
@@ -640,7 +751,11 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(500);
   Serial.println();
+#if LEAF_BLE_ONLY
+  Serial.println("LEAF BLE-only — WROOM + MCP2515 8MHz (SoftAP OFF)");
+#else
   Serial.println("LEAF SoftAP — WROOM + MCP2515 8MHz");
+#endif
   Serial.println("Car OBD: pin6=H pin14=L pin4=GND | MCP 120 jumper OFF");
   pinMode(PIN_INT, INPUT_PULLUP);
   logsBegin();
@@ -648,26 +763,54 @@ void setup() {
   udsInit();
   udsSetSend(mcpSend);
   udsSetAutoPoll(false);
+  obdInit();
+  obdSetSend(mcpSend);
+  bleSetCommandHandler(handleBleCommand);
+  // Bring MCP up BEFORE NimBLE — SPI init was flaking after BLE start
+  g.twai_ok = startCan();
+#if LEAF_BLE_ONLY
+  // Classic ESP32: SoftAP + NimBLE share the 2.4 GHz radio; SoftAP often
+  // starves advertising so phones show LEAF missing / BT "inactive".
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  delay(200);
+  bleBegin("LEAF");
+#else
   initSoftAp();
   delay(100);
   initWeb();
   bleBegin("LEAF");
-  g.twai_ok = startCan();
+#endif
+#if LEAF_BLE_ONLY
+  Serial.println("SoftAP disabled · BLE NUS only (phone APK path)");
+#else
   Serial.printf("Stations=%u  SoftAP LEAF / 12345678 + BLE NUS\n", WiFi.softAPgetStationNum());
+#endif
+  if (!g.twai_ok) {
+    Serial.println("MCP retry after radio init...");
+    g.twai_ok = startCan();
+  }
 }
 
 void loop() {
+#if !LEAF_BLE_ONLY
   dnsServer.processNextRequest();
   server.handleClient();
+#endif
 
   while (Serial.available()) {
     const char c = (char)Serial.read();
     if (c == 'N' || c == 'n') {
-      applyCanParams(g_can.bitrate_kbps, false, false);
-      Serial.println("Serial -> NORMAL");
+      applyCanParams(500, false, false);
+      Serial.println("Serial -> 500k NORMAL");
     } else if (c == 'L' || c == 'l') {
-      applyCanParams(g_can.bitrate_kbps, true, false);
-      Serial.println("Serial -> LISTEN");
+      applyCanParams(500, true, false);
+      Serial.println("Serial -> 500k LISTEN");
+    } else if (c == 'U' || c == 'u') {
+      handleBleCommand("UDS");
+    } else if (c == 'O' || c == 'o') {
+      handleBleCommand("OBD");
     }
   }
 
@@ -688,7 +831,12 @@ void loop() {
       fr.id = (uint32_t)id;
       fr.len = len > 8 ? 8 : len;
       memcpy(fr.data, d, fr.len);
-      if (!g_can.listen_only && (fr.id == UDS_TX_ID || fr.id == UDS_RX_ID)) udsOnFrame(fr);
+      if (!g_can.listen_only) {
+        if (fr.id == UDS_TX_ID || fr.id == UDS_RX_ID) udsOnFrame(fr);
+        if (fr.id == OBD_METER_RX || fr.id == OBD_LBC_RX || fr.id == OBD_VCM_RX ||
+            fr.id == OBD_METER_TX || fr.id == OBD_LBC_TX || fr.id == OBD_VCM_TX)
+          obdOnFrame(fr);
+      }
 
       switch (fr.id) {
         case CAN_ID_1DB:
@@ -743,6 +891,52 @@ void loop() {
   pollErrors();
   scanTick(now, g_can.rx_total, g_can.tec, g_can.rec, g_can.bus_errors, g_can.bus_off);
 
+  // ZE1 OBD active poll: auto when silent, or Field-control OBD button.
+  // If poll arms while still LISTEN, flip to NORMAL and tick again so TX starts.
+  if (g.twai_ok && !scanBusy()) {
+    obdTick(now, g_can.rx_total, g_can.listen_only);
+    if ((obdEnabled() || obdWantsNormal()) && g_can.listen_only) {
+      applyCanParams(g_can.bitrate_kbps ? g_can.bitrate_kbps : 500, false, false);
+      Serial.println("OBD -> NORMAL (needed for UDS TX)");
+      obdTick(now, g_can.rx_total, g_can.listen_only);
+    }
+    const ObdZe1Metrics &om = obdGet();
+    if (om.dash_ok && !isnan(om.dash_soc)) {
+      g.dash_soc = om.dash_soc;
+      // Prefer dash SOC on silent OBD (no 0x55B broadcast)
+      if (isnan(g.soc) || (now - g.soc_ms) > 5000) {
+        g.soc = om.dash_soc;
+        g.soc_ms = om.updated_ms ? om.updated_ms : now;
+      }
+    }
+    if (om.pack_ok && !isnan(om.pack_soc)) {
+      // Prefer precise pack SOC from LBC when present
+      g.soc = om.pack_soc;
+      g.soc_ms = om.updated_ms ? om.updated_ms : now;
+    }
+    if (om.soh_ok && !isnan(om.soh)) {
+      g.soh = om.soh;
+      g.soh_ms = om.updated_ms ? om.updated_ms : now;
+    }
+    if (!isnan(om.hx)) g.hx = om.hx;
+    if (!isnan(om.ah)) g.ah = om.ah;
+    if (!isnan(om.ah_rem)) g.ah_rem = om.ah_rem;
+    if (!isnan(om.current_a)) {
+      g.pack_a = om.current_a;
+      if (!isnan(g.pack_v)) g.pack_kw = g.pack_v * g.pack_a / 1000.0f;
+    }
+    if (om.speed_ok && !isnan(om.speed_kmh)) g.speed_kmh = om.speed_kmh;
+    if (om.temp_ok) {
+      if (!isnan(om.temp_min)) g.temp_min = om.temp_min;
+      if (!isnan(om.temp_max)) g.temp_max = om.temp_max;
+      if (!isnan(om.temp_avg)) {
+        g.temp_avg = om.temp_avg;
+        g.bat_temp_c = om.temp_avg;
+      }
+    }
+  }
+
+  static uint32_t g_cells_ble_ms = 0;
   if (g.twai_ok && !g_can.listen_only && !scanBusy()) {
     if (g_can.rx_total > 0 && !udsAutoPollEnabled()) udsSetAutoPoll(true);
     udsTick(now);
@@ -752,6 +946,42 @@ void loop() {
       g.cell_max_mv = uc.max_mv;
       g.cell_avg_mv = (uint16_t)((uc.min_mv + uc.max_mv) / 2);
       g.cell_valid = true;
+      // ZE1 96sNp: sum of series cell-pair mV ≈ pack voltage (OVMS also has trailer V/100)
+      {
+        uint32_t sum_mv = 0;
+        uint16_t n_ok = 0;
+        for (int i = 0; i < UDS_CELL_COUNT; i++) {
+          if (uc.mv[i] >= 500 && uc.mv[i] < 5000) {
+            sum_mv += uc.mv[i];
+            n_ok++;
+          }
+        }
+        if (n_ok >= 90) {
+          g.pack_v = sum_mv / 1000.0f;
+          if (!isnan(g.pack_a)) g.pack_kw = g.pack_v * g.pack_a / 1000.0f;
+        }
+      }
+      // Push 96 cells to phone APK once per successful UDS parse
+      if (bleConnected() && uc.updated_ms != 0 && uc.updated_ms != g_cells_ble_ms) {
+        g_cells_ble_ms = uc.updated_ms;
+        char hdr[96];
+        snprintf(hdr, sizeof(hdr), "CELLS n=96 min=%u max=%u dV=%u",
+                 (unsigned)uc.min_mv, (unsigned)uc.max_mv, (unsigned)uc.delta_mv);
+        bleNotifyLine(hdr);
+        delay(20);
+        for (int chunk = 0; chunk < 6; chunk++) {
+          char line[160];
+          int pos = snprintf(line, sizeof(line), "CV%d=", chunk);
+          for (int i = 0; i < 16 && pos > 0 && pos < (int)sizeof(line) - 8; i++) {
+            const int idx = chunk * 16 + i;
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%u", i ? "," : "",
+                            (unsigned)uc.mv[idx]);
+          }
+          bleNotifyLine(line);
+          delay(20);
+        }
+        Serial.println("BLE NUS sent CELLS + CV0..CV5");
+      }
     }
   }
 
@@ -760,6 +990,21 @@ void loop() {
     if (!isnan(g.pack_a)) histPush(g_cur_hist, g_cur_len, g_cur_head, g.pack_a);
     if (!isnan(g.bat_temp_c)) histPush(g_tmp_hist, g_tmp_len, g_tmp_head, g.bat_temp_c);
     g_last_hist_ms = now;
+  }
+
+  // Keep advertising alive if phone never connected / dropped without callback
+  static uint32_t g_last_adv_ms = 0;
+  if ((now - g_last_adv_ms) >= 3000) {
+    g_last_adv_ms = now;
+    bleEnsureAdvertising();
+  }
+
+  // If MCP failed at boot (loose CS / power glitch), keep retrying
+  static uint32_t g_last_mcp_retry_ms = 0;
+  if (!g.twai_ok && (now - g_last_mcp_retry_ms) >= 5000) {
+    g_last_mcp_retry_ms = now;
+    Serial.println("MCP periodic retry...");
+    g.twai_ok = startCan();
   }
 
   if ((now - g_last_print_ms) >= 1000) {
@@ -779,23 +1024,37 @@ void loop() {
       memcpy(ids + idpos, hex, hl + 1);
       idpos += hl;
     }
-    char ble_line[160];
+    // Stable KEY=value tokens for APK (MTU 185). Sentinels: -1 missing, A=-999 missing.
+    char ble_line[200];
+    const float kw =
+        (!isnan(g.pack_v) && !isnan(g.pack_a)) ? (g.pack_v * g.pack_a / 1000.0f) : NAN;
     snprintf(ble_line, sizeof(ble_line),
-             "SOC=%.1f SOH=%.0f RX=%lu V=%.1f A=%.1f IDS=%s",
+             "SOC=%.1f SOH=%.0f HX=%.1f AH=%.2f AHR=%.2f SPD=%.1f "
+             "TMIN=%.1f TMAX=%.1f TAVG=%.1f V=%.1f A=%.1f KW=%.2f RX=%lu IDS=%s",
              isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh,
-             (unsigned long)g_can.rx_total, isnan(g.pack_v) ? -1.0f : g.pack_v,
-             isnan(g.pack_a) ? -999.0f : g.pack_a, ids[0] ? ids : "-");
+             isnan(g.hx) ? -1.0f : g.hx, isnan(g.ah) ? -1.0f : g.ah,
+             isnan(g.ah_rem) ? -1.0f : g.ah_rem, isnan(g.speed_kmh) ? -1.0f : g.speed_kmh,
+             isnan(g.temp_min) ? -1.0f : g.temp_min, isnan(g.temp_max) ? -1.0f : g.temp_max,
+             isnan(g.temp_avg) ? -1.0f : g.temp_avg, isnan(g.pack_v) ? -1.0f : g.pack_v,
+             isnan(g.pack_a) ? -999.0f : g.pack_a, isnan(kw) ? -999.0f : kw,
+             (unsigned long)g_can.rx_total, ids[0] ? ids : "-");
     bleNotifyLine(ble_line);
-    Serial.printf("RX=%lu last=0x%03lX %uk/%s TEC=%lu REC=%lu | SOC=%.1f SOH=%.0f AP=%u BLE=%u\n",
-                  (unsigned long)g_can.rx_total, (unsigned long)g_can.last_id,
-                  (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
-                  (unsigned long)g_can.tec, (unsigned long)g_can.rec,
-                  isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh,
-                  WiFi.softAPgetStationNum(), bleConnected() ? 1u : 0u);
+    Serial.printf(
+        "RX=%lu last=0x%03lX %uk/%s | SOC=%.1f SOH=%.0f Hx=%.1f SPD=%.1f V=%.1f A=%.1f BLE=%u\n",
+        (unsigned long)g_can.rx_total, (unsigned long)g_can.last_id,
+        (unsigned)g_can.bitrate_kbps, g_can.listen_only ? "LISTEN" : "NORMAL",
+        isnan(g.soc) ? -1.0f : g.soc, isnan(g.soh) ? -1.0f : g.soh,
+        isnan(g.hx) ? -1.0f : g.hx, isnan(g.speed_kmh) ? -1.0f : g.speed_kmh,
+        isnan(g.pack_v) ? -1.0f : g.pack_v, isnan(g.pack_a) ? -999.0f : g.pack_a,
+        bleConnected() ? 1u : 0u);
   }
   if ((now - g_last_ap_ms) >= 10000) {
     g_last_ap_ms = now;
+#if LEAF_BLE_ONLY
+    Serial.printf("BLE-only mode · connected=%u\n", bleConnected() ? 1u : 0u);
+#else
     Serial.printf("AP IP=%s stations=%u\n", WiFi.softAPIP().toString().c_str(),
                   WiFi.softAPgetStationNum());
+#endif
   }
 }
