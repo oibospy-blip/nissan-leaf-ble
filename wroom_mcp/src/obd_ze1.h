@@ -17,6 +17,7 @@
 #define OBD_VCM_RX 0x79A
 
 #define OBD_CYCLE_MS 5000UL      // calm LeafSpy-like full cycle
+#define OBD_SPD_FAST_MS 200UL    // VCM speed-only poll while race timer armed
 #define OBD_SILENT_ARM_MS 3000UL // auto-start after RX stays 0
 #define OBD_TXN_TIMEOUT_MS 2500UL
 #define OBD_PAYLOAD_MAX 360
@@ -47,6 +48,8 @@ void obdInit();
 void obdSetSend(CanSendFn fn);
 void obdSetEnabled(bool on);
 bool obdEnabled();
+void obdSetSpeedFast(bool on);  // VCM 22 121A only @ OBD_SPD_FAST_MS
+bool obdSpeedFast();
 void obdRequestNow();  // one cycle ASAP
 void obdTick(uint32_t now_ms, uint32_t rx_total, bool listen_only);
 void obdOnFrame(const CanFrame &msg);

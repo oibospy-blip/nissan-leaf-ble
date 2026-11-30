@@ -15,4 +15,6 @@ C:\Users\radek\flutter347\bin\flutter build apk --release
 ```
 
 Output: `build\app\outputs\flutter-apk\app-release.apk`  
-Shipped copy: `..\dist\LEAF-BLE-1.0.0.apk`
+Shipped copy: `..\dist\LEAF-BLE-1.1.1.apk`
+
+Race timers (APK stopwatch from SPD NUS): **0–100** and **80–120**. Arming sends `SPDFAST ON` (VCM-only ~200 ms + ~5 Hz NUS); cancel/finish sends `SPDFAST OFF`.

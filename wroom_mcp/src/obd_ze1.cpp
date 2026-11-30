@@ -20,6 +20,7 @@ enum ObdTxn : uint8_t {
 static CanSendFn g_send = nullptr;
 static bool g_enabled = false;
 static bool g_oneshot = false;
+static bool g_spd_fast = false;
 static bool g_soh_done = false;
 static bool g_want_normal_hint = false;
 static ObdStep g_step = OBD_STEP_IDLE;
@@ -229,6 +230,15 @@ static void finishLbc61() {
 
 static void advanceAfterTxnOk() {
   g_txn = OBD_TXN_IDLE;
+  if (g_spd_fast) {
+    // Speed-only loop: finish VCM then idle until next fast tick
+    if (g_step == OBD_STEP_VCM_SPD) finishVcmSpeed();
+    g_step = OBD_STEP_IDLE;
+    g_oneshot = false;
+    g_next_cycle_ms = millis() + OBD_SPD_FAST_MS;
+    setStatus(g_enabled ? "spd_fast" : "idle");
+    return;
+  }
   if (g_step == OBD_STEP_DASH_SOC) {
     finishDashSoc();
     g_step = OBD_STEP_LBC_01;
@@ -291,7 +301,7 @@ static bool kickStep() {
 }
 
 static void startCycle() {
-  g_step = OBD_STEP_DASH_SOC;
+  g_step = g_spd_fast ? OBD_STEP_VCM_SPD : OBD_STEP_DASH_SOC;
   g_txn = OBD_TXN_IDLE;
   kickStep();  // abortTxn + backoff already on fail
 }
@@ -313,6 +323,7 @@ void obdInit() {
   setStatus("idle");
   g_enabled = false;
   g_oneshot = false;
+  g_spd_fast = false;
   g_soh_done = false;
   g_step = OBD_STEP_IDLE;
   g_txn = OBD_TXN_IDLE;
@@ -340,6 +351,30 @@ void obdSetEnabled(bool on) {
 }
 
 bool obdEnabled() { return g_enabled; }
+
+void obdSetSpeedFast(bool on) {
+  g_spd_fast = on;
+  if (on) {
+    g_enabled = true;
+    g_oneshot = true;
+    g_next_cycle_ms = millis();
+    g_want_normal_hint = true;
+    // Abort multi-step cycle so next tick starts VCM-only
+    g_step = OBD_STEP_IDLE;
+    g_txn = OBD_TXN_IDLE;
+    setStatus("spd_fast_on");
+    Serial.println("OBD SPD FAST ON (VCM ~200ms)");
+  } else {
+    setStatus(g_enabled ? "spd_fast_off" : "off");
+    Serial.println("OBD SPD FAST OFF");
+    if (g_enabled) {
+      g_oneshot = true;
+      g_next_cycle_ms = millis();
+    }
+  }
+}
+
+bool obdSpeedFast() { return g_spd_fast; }
 
 void obdRequestNow() {
   g_enabled = true;

@@ -306,10 +306,21 @@ static void handleBleCommand(const char *line) {
     return;
   }
   if (cmd == "OBD OFF") {
+    obdSetSpeedFast(false);
     obdSetEnabled(false);
     return;
   }
-  Serial.println("BLE cmd ? Use: LISTEN, NORMAL, RESET, UDS, OBD (500k only)");
+  if (cmd == "SPDFAST ON" || cmd == "SPD FAST ON" || cmd == "RACE ON") {
+    // VCM speed-only @ ~200 ms + faster NUS while APK race timer armed
+    if (g_can.listen_only) applyCanParams(500, false, false);
+    obdSetSpeedFast(true);
+    return;
+  }
+  if (cmd == "SPDFAST OFF" || cmd == "SPD FAST OFF" || cmd == "RACE OFF") {
+    obdSetSpeedFast(false);
+    return;
+  }
+  Serial.println("BLE cmd ? Use: LISTEN, NORMAL, RESET, UDS, OBD, SPDFAST ON/OFF");
 }
 
 static void decode1DB(const uint8_t *d) {
@@ -1007,7 +1018,9 @@ void loop() {
     g.twai_ok = startCan();
   }
 
-  if ((now - g_last_print_ms) >= 1000) {
+  // NUS: 1 Hz normal; ~5 Hz while SPDFAST (race timer) so APK stopwatch has denser SPD
+  const uint32_t nus_period_ms = obdSpeedFast() ? 200UL : 1000UL;
+  if ((now - g_last_print_ms) >= nus_period_ms) {
     g_last_print_ms = now;
     // Compact NUS line for phone chart app (MTU usually >=100 after connect)
     char ids[48] = {0};

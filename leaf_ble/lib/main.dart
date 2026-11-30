@@ -13,7 +13,20 @@ const String kNusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const String kNusRx = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // phone → device
 const String kNusTx = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // device → phone
 const String kDeviceName = 'LEAF';
-const String kAppVersion = '1.1.0';
+const String kAppVersion = '1.1.1';
+
+enum RaceKind { none, zero100, eighty120 }
+
+enum RacePhase { idle, armed, running, done, aborted }
+
+class RaceResult {
+  final RaceKind kind;
+  final double seconds;
+  final DateTime at;
+  RaceResult(this.kind, this.seconds, this.at);
+
+  String get label => kind == RaceKind.zero100 ? '0–100' : '80–120';
+}
 
 const Color kBg = Color(0xFF0F1410);
 const Color kPanel = Color(0xFF182019);
@@ -186,6 +199,19 @@ class _DashboardPageState extends State<DashboardPage> {
   int _cellChunks = 0;
   static const int _histCap = 3600; // ~60 min @ 1 Hz
 
+  // 0–100 / 80–120 race timers (APK stopwatch from SPD NUS samples)
+  RaceKind _raceKind = RaceKind.none;
+  RacePhase _racePhase = RacePhase.idle;
+  DateTime? _raceStartAt;
+  double? _raceElapsed; // live while running; final when done
+  RaceResult? _lastRace;
+  bool _raceSawBelowGate = false; // must be below start gate before launch
+  Timer? _raceUiTick;
+  Timer? _raceTimeout;
+  static const double _kZeroGate = 2.0; // ≤2 km/h = stationary for 0–100
+  static const double _kMoveGate = 2.0; // >2 km/h starts 0–100
+  static const Duration _kRaceTimeout = Duration(seconds: 90);
+
   void _setStatus(String s) {
     if (!mounted) return;
     setState(() => _status = s);
@@ -193,6 +219,8 @@ class _DashboardPageState extends State<DashboardPage> {
 
   @override
   void dispose() {
+    _raceUiTick?.cancel();
+    _raceTimeout?.cancel();
     _notifySub?.cancel();
     _connSub?.cancel();
     _scanSub?.cancel();
@@ -561,13 +589,182 @@ class _DashboardPageState extends State<DashboardPage> {
     push(_socHist, t.soc);
     push(_spdHist, t.speed);
     push(_aHist, t.packA);
+    _onRaceSpeed(t.speed, now);
     if (!mounted) return;
     setState(() {
       _tel = t;
-      _status = 'Live · ${now.hour.toString().padLeft(2, '0')}:'
-          '${now.minute.toString().padLeft(2, '0')}:'
-          '${now.second.toString().padLeft(2, '0')}';
+      if (_racePhase == RacePhase.idle || _racePhase == RacePhase.done) {
+        _status = 'Live · ${now.hour.toString().padLeft(2, '0')}:'
+            '${now.minute.toString().padLeft(2, '0')}:'
+            '${now.second.toString().padLeft(2, '0')}';
+      }
     });
+  }
+
+  String _raceKindLabel(RaceKind k) =>
+      k == RaceKind.zero100 ? '0–100' : '80–120';
+
+  double _raceStopGate(RaceKind k) =>
+      k == RaceKind.zero100 ? 100.0 : 120.0;
+
+  void _clearRaceTimers() {
+    _raceUiTick?.cancel();
+    _raceUiTick = null;
+    _raceTimeout?.cancel();
+    _raceTimeout = null;
+  }
+
+  Future<void> _setSpdFast(bool on) async {
+    await _sendCmd(on ? 'SPDFAST ON' : 'SPDFAST OFF');
+  }
+
+  Future<void> _armRace(RaceKind kind) async {
+    if (!_connected) {
+      _setStatus('Connect LEAF before arming race timer');
+      return;
+    }
+    if (_racePhase == RacePhase.armed || _racePhase == RacePhase.running) {
+      if (_raceKind == kind) {
+        await _abortRace('Canceled');
+        return;
+      }
+      await _abortRace('Switched');
+    }
+
+    _clearRaceTimers();
+    final spd = _tel.speed;
+    final below = kind == RaceKind.zero100
+        ? (spd == null || spd <= _kZeroGate)
+        : (spd == null || spd < 80.0);
+
+    setState(() {
+      _raceKind = kind;
+      _racePhase = RacePhase.armed;
+      _raceStartAt = null;
+      _raceElapsed = null;
+      _raceSawBelowGate = below;
+      _status = below
+          ? '${_raceKindLabel(kind)} armed · waiting for start…'
+          : '${_raceKindLabel(kind)} armed · slow below '
+              '${kind == RaceKind.zero100 ? "2" : "80"} km/h first';
+    });
+
+    await _setSpdFast(true);
+    _raceTimeout = Timer(_kRaceTimeout, () {
+      if (!mounted) return;
+      if (_racePhase == RacePhase.armed || _racePhase == RacePhase.running) {
+        _abortRace('Timeout (${_kRaceTimeout.inSeconds}s)');
+      }
+    });
+  }
+
+  Future<void> _abortRace(String why) async {
+    _clearRaceTimers();
+    final kind = _raceKind;
+    setState(() {
+      _racePhase = RacePhase.aborted;
+      _raceElapsed = null;
+      _raceStartAt = null;
+      _status = '${_raceKindLabel(kind)} $why';
+      _raceKind = RaceKind.none;
+    });
+    await _setSpdFast(false);
+  }
+
+  void _finishRace(DateTime at) {
+    final start = _raceStartAt;
+    final kind = _raceKind;
+    if (start == null || kind == RaceKind.none) return;
+    final sec = at.difference(start).inMilliseconds / 1000.0;
+    _clearRaceTimers();
+    setState(() {
+      _raceElapsed = sec;
+      _racePhase = RacePhase.done;
+      _lastRace = RaceResult(kind, sec, at);
+      _status =
+          '${_raceKindLabel(kind)} = ${sec.toStringAsFixed(1)} s';
+      _raceKind = RaceKind.none;
+    });
+    _setSpdFast(false);
+  }
+
+  void _onRaceSpeed(double? spd, DateTime at) {
+    if (spd == null) return;
+    if (_racePhase != RacePhase.armed && _racePhase != RacePhase.running) {
+      return;
+    }
+    final kind = _raceKind;
+    if (kind == RaceKind.none) return;
+
+    if (_racePhase == RacePhase.armed) {
+      if (kind == RaceKind.zero100) {
+        if (spd <= _kZeroGate) {
+          _raceSawBelowGate = true;
+          if (mounted) {
+            setState(() =>
+                _status = '0–100 armed · stationary · go when ready');
+          }
+        } else if (_raceSawBelowGate && spd > _kMoveGate) {
+          _raceStartAt = at;
+          _racePhase = RacePhase.running;
+          _raceElapsed = 0;
+          _raceUiTick?.cancel();
+          _raceUiTick = Timer.periodic(const Duration(milliseconds: 100), (_) {
+            final s = _raceStartAt;
+            if (!mounted || s == null || _racePhase != RacePhase.running) {
+              return;
+            }
+            setState(() {
+              _raceElapsed =
+                  DateTime.now().difference(s).inMilliseconds / 1000.0;
+              _status =
+                  '0–100 running · ${_raceElapsed!.toStringAsFixed(1)} s · '
+                  '${_fmt(_tel.speed, 1)} km/h';
+            });
+          });
+          if (mounted) {
+            setState(() => _status = '0–100 started!');
+          }
+        }
+      } else {
+        // 80→120: must see below 80, then cross ≥80 to start
+        if (spd < 80.0) {
+          _raceSawBelowGate = true;
+          if (mounted) {
+            setState(() =>
+                _status = '80–120 armed · below 80 · accelerate through');
+          }
+        } else if (_raceSawBelowGate && spd >= 80.0) {
+          _raceStartAt = at;
+          _racePhase = RacePhase.running;
+          _raceElapsed = 0;
+          _raceUiTick?.cancel();
+          _raceUiTick = Timer.periodic(const Duration(milliseconds: 100), (_) {
+            final s = _raceStartAt;
+            if (!mounted || s == null || _racePhase != RacePhase.running) {
+              return;
+            }
+            setState(() {
+              _raceElapsed =
+                  DateTime.now().difference(s).inMilliseconds / 1000.0;
+              _status =
+                  '80–120 running · ${_raceElapsed!.toStringAsFixed(1)} s · '
+                  '${_fmt(_tel.speed, 1)} km/h';
+            });
+          });
+          if (mounted) {
+            setState(() => _status = '80–120 started @ ${_fmt(spd, 1)}!');
+          }
+        }
+      }
+    }
+
+    if (_racePhase == RacePhase.running) {
+      final stop = _raceStopGate(kind);
+      if (spd >= stop) {
+        _finishRace(at);
+      }
+    }
   }
 
   Future<void> disconnect() async {
@@ -583,6 +780,7 @@ class _DashboardPageState extends State<DashboardPage> {
     try {
       await _device?.disconnect();
     } catch (_) {}
+    _clearRaceTimers();
     if (!mounted) return;
     setState(() {
       _device = null;
@@ -591,6 +789,10 @@ class _DashboardPageState extends State<DashboardPage> {
       _scanning = false;
       _connecting = false;
       _connected = false;
+      _raceKind = RaceKind.none;
+      _racePhase = RacePhase.idle;
+      _raceElapsed = null;
+      _raceStartAt = null;
       _status = 'Disconnected — tap Connect LEAF';
     });
   }
@@ -710,6 +912,9 @@ class _DashboardPageState extends State<DashboardPage> {
                   ),
                 ],
               ),
+              const SizedBox(height: 12),
+
+              _raceCard(),
               const SizedBox(height: 12),
 
               // Secondary: Ah / temps / pack
@@ -863,6 +1068,113 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _raceCard() {
+    final active = _racePhase == RacePhase.armed ||
+        _racePhase == RacePhase.running;
+    final elapsed = _raceElapsed;
+    final last = _lastRace;
+    String phaseText;
+    switch (_racePhase) {
+      case RacePhase.armed:
+        phaseText = 'ARMED ${_raceKindLabel(_raceKind)}';
+        break;
+      case RacePhase.running:
+        phaseText = 'RUNNING ${_raceKindLabel(_raceKind)}';
+        break;
+      case RacePhase.done:
+        phaseText = last != null
+            ? 'LAST ${last.label} ${last.seconds.toStringAsFixed(1)} s'
+            : 'DONE';
+        break;
+      case RacePhase.aborted:
+        phaseText = 'CANCELED';
+        break;
+      case RacePhase.idle:
+        phaseText = last != null
+            ? 'LAST ${last.label} ${last.seconds.toStringAsFixed(1)} s'
+            : 'IDLE';
+        break;
+    }
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text('Race timer',
+                  style:
+                      TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+              const Spacer(),
+              _badge(phaseText, ok: _racePhase == RacePhase.done || !active),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            active && elapsed != null
+                ? '${elapsed.toStringAsFixed(1)} s'
+                : (last != null
+                    ? '${last.label}: ${last.seconds.toStringAsFixed(1)} s'
+                    : 'Arm · start on SPD gate · stop at target'),
+            style: TextStyle(
+              color: active ? kSpd : kMuted,
+              fontSize: active ? 36 : 13,
+              fontWeight: active ? FontWeight.w700 : FontWeight.w400,
+              height: 1.1,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _raceButton(
+                '0–100',
+                RaceKind.zero100,
+                active && _raceKind == RaceKind.zero100,
+              ),
+              _raceButton(
+                '80–120',
+                RaceKind.eighty120,
+                active && _raceKind == RaceKind.eighty120,
+              ),
+              if (active)
+                OutlinedButton(
+                  onPressed: () => _abortRace('Canceled'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: kWait,
+                    side: const BorderSide(color: kWait),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                  ),
+                  child: const Text('Cancel'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '0–100: arm while ≤2 km/h, starts when moving, stops ≥100. '
+            '80–120: arm below 80, starts crossing 80, stops ≥120. '
+            'Uses SPDFAST (~5 Hz) while armed.',
+            style: TextStyle(color: kMuted, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _raceButton(String label, RaceKind kind, bool isActive) {
+    return OutlinedButton(
+      onPressed: _connected ? () => _armRace(kind) : null,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: isActive ? kBg : kInk,
+        backgroundColor: isActive ? kSpd : Colors.transparent,
+        side: BorderSide(color: isActive ? kSpd : const Color(0xFF3A5A3A)),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      ),
+      child: Text(isActive ? 'Stop $label' : label),
     );
   }
 
